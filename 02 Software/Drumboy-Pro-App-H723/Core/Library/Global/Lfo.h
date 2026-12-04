@@ -1,7 +1,15 @@
 #ifndef __LFODATA_H_
 #define __LFODATA_H_
 
-const float kLfoDataLibrary[5][3200] = {
+// One copy in flash for every file that includes this (2026-11-27: a namespace-scope const array has internal linkage,
+// so Controller.cpp and ControllerAudio.cpp each linked their own 62.5 KB). C++14 has no inline variables: the table is
+// the static member of a class template, which the linker keeps once; kLfoDataLibrary refers to it.
+template <typename T>
+struct LfoTable {
+    static const float data[5][3200];
+};
+template <typename T>
+const float LfoTable<T>::data[5][3200] = {
     // sine
     {0.5000000f, 0.5009817f, 0.5019635f, 0.5029452f, 0.5039270f, 0.5049087f, 0.5058903f, 0.5068720f,
     0.5078537f, 0.5088353f, 0.5098168f, 0.5107984f, 0.5117799f, 0.5127613f, 0.5137427f, 0.5147241f,
@@ -1807,5 +1815,6 @@ const float kLfoDataLibrary[5][3200] = {
     0.7960420f, 0.2267391f, 0.3308710f, 0.4943836f, 0.5196335f, 0.7376836f, 0.0260522f, 0.7384138f,
     0.8061289f, 0.0013984f, 0.5619914f, 0.0187272f, 0.1383188f, 0.8711894f, 0.0549617f, 0.9074002f,
     0.6674904f, 0.7659259f, 0.6752260f, 0.7583812f, 0.7319631f, 0.8948595f, 0.3598453f, 0.3828136f}};
+static const float (&kLfoDataLibrary)[5][3200] = LfoTable<void>::data;
      
 #endif

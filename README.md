@@ -27,13 +27,17 @@ The MCU sits at the center of six subsystems: an NT35510 display driven over a 1
 
 ## Features
 
-- **10 sample layers**, each independently modulated by a 10-slot LFO matrix (sample-and-hold at note-trigger time)
-- **Per-layer routing** into a shared DSP chain: parametric EQ → 2× multimode filter → 2× send effect → stereo reverb
-- **9 effect types** per send slot: Delay, Chorus, Flanger, Phaser, Compressor, Expander, Overdrive, Distortion, Bitcrusher
-- **Freeverb/Schroeder-Moorer style reverb** with pre-delay and stereo surround derivation
-- **Sequencer** with 5 song banks per layer, 64 beats per bank, and algorithmic complex-fill generation (timing alignment × level curve templates)
+- **10 layers**, each a **SAMPLE** or a **SYNTH** voice (10 synth engines with AD envelope, GATE / SLIDE / ARP), switchable at any time
+- **10 LFOs** (shape, invert, jitter) assignable to layer, filter, effect and synth parameters (sampled at note-trigger time)
+- **Parallel per-layer sends** to FILTER 1 / 2, EFFECT 1 / 2 and REVERB, then a 6-band master EQ, pan, low-pass and a look-ahead limiter
+- **Multimode filters** (6 / 12 / 24 dB, LP / HP / BP / BS) with drive, envelope and mix
+- **9 effect types** per send slot: Delay, Chorus, Flanger, Phaser, Compressor, Expander, Overdrive, Distortion, Bitcrusher (oversampled drive / distortion)
+- **True-stereo Freeverb-style reverb** with low cut, pre-delay and surround width
+- **Sequencer** with 5 song banks per layer, 128 beats per bank, per-beat tune and synth data, and algorithmic complex-fill generation
+- **GLOBAL · DSP** overview of the whole signal chain and LFOs, **GLOBAL · ABOUT** with firmware / hardware version and card usage
 - **MIDI In/Out** (opto-isolated input) and **Sync In/Out** for external clock/gate sync
 - **SD-card firmware updates** via a dedicated bootloader with CRC-32 verified staged writes
+- 100 project and 100 drumkit slots; files from older firmware are converted at the first start (backup in `System/Backup`)
 - Fully open hardware (KiCad) and firmware (C/C++ against the STM32 HAL) — no CMSIS-DSP or external DSP library, all hand-rolled biquad/delay-line DSP on the Cortex-M7 FPU
 
 ## Repository structure
@@ -45,10 +49,11 @@ The MCU sits at the center of six subsystems: an NT35510 display driven over a 1
   Drawing/    Mechanical drawings, enclosure models, graphics, fonts
 
 02 Software/
-  Drumboy-Pro-Boot-H723/   Bootloader — STM32CubeIDE project (own repo, linked below)
-  Drumboy-Pro-App-H723/    Application firmware — STM32CubeIDE project (own repo, linked below)
-  Firmware/                 Prebuilt firmware binaries
-  Sd Card/                  Reference SD card contents (samples, presets, drumkits, system data)
+  Drumboy-Pro-Boot-H723/   Bootloader V2.00 — STM32CubeIDE project
+  Drumboy-Pro-App-H723/    Application firmware V1.10 — STM32CubeIDE project (common/: code shared with the
+                           other Randomwaves instruments: LCD, panel graphs, menu tabs)
+  Firmware/                 Firmware V1.10: update file, application binary, update file builder
+  Sd Card/                  Reference SD card contents (samples, presets, first 5 projects and drumkits, system images)
 ```
 
 ### Related repositories
@@ -70,10 +75,33 @@ A full BOM is generated from KiCad at `production/bom.csv`. See the [wiki](https
 
 ## Firmware
 
-Built with **STM32CubeIDE**, written in C/C++ against the STM32 HAL.
+Current version: **firmware V1.10** for the **Ver 09** board (hardware files in this repository). Built with
+**STM32CubeIDE**, written in C/C++ against the STM32 HAL.
 
-- Bootloader owns flash sector 0 (`0x08000000`–`0x0801FFFF`)
+- Bootloader owns flash sector 0 (`0x08000000`–`0x0801FFFF`; V2.00 keeps a version record in its last 32 bytes)
 - Application owns sectors 1–7 (`0x08020000`–`0x080FFFFF`), with the vector table relocated at startup
+
+### Updating to V1.10 from the SD card
+
+1. Copy `02 Software/Firmware/Drumboy_Pro_Fw_01_10.bin` to the root of the SD card.
+2. Replace the card's `System/Image` folder with `02 Software/Sd Card/System/Image`: V1.10 reads the screen images
+   as `.bmp` files (the earlier `.rwi` files are no longer used; without the new images the device reports a
+   system file error).
+3. Switch the device on: the bootloader checks the file (header, size, CRC-32), writes it and starts V1.10. The update
+   file is then moved to `System/Firmware`. Projects and drumkits from older firmware are converted at the first start
+   to the V1.10 file format ("[ n FILES CONVERTED ]"); a copy of each old file is kept in `System/Backup/File` and
+   `System/Backup/Drumkit`. V1.10 files cannot be used with earlier firmware (to go back, restore the backups).
+
+The update file works with the bootloader shipped on the devices. `Drumboy-Pro-Firmware-Builder.cpp` makes the update
+file from `Drumboy-Pro-App-H723.bin` (header, version, size, CRC-32; payload padded to 32-byte flash words).
+
+### Bootloader V2.00
+
+The bootloader source here is **V2.00** (not yet tested on hardware; devices ship with the earlier bootloader, which
+cannot be updated from the SD card). Same update file format; new: application check before the jump ("NO FIRMWARE"
+screen instead of a dark screen), the update file is kept after a failed write and retried, the highest version is
+taken when there are several files, an SD card that does not answer no longer stops the start-up, and a version
+record for the application.
 
 To flash over SWD, wire an ST-Link V2 to the board's `SWDIO` (PA13), `SWCLK` (PA14), and `GND` pins, then build and flash from STM32CubeIDE. See the wiki's [Build, Flash & Debug](https://www.randomwaves.io/drumboy-pro/drumboy-pro-wiki.html) section for details.
 

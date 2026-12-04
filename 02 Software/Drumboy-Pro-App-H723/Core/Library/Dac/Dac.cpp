@@ -1,4 +1,7 @@
 #include "Dac.h"
+
+// SGTL5000 register transfers: 10 ms is far more than a 4-byte transfer needs at 100 / 400 kHz (was HAL_MAX_DELAY)
+static const uint32_t kDacI2cTimeoutMs = 10;
 #include "string.h"
 
 // Line-in ADC analog gain, in 1.5 dB steps: 0x0 = 0 dB, 0x3 = +4.5 dB, 0xF = +22.5 dB.
@@ -27,12 +30,9 @@ uint16_t Dac::readRegisterFull(uint16_t reg) {
 
     // 2. I2C TRANSFER
     // Send register address, then read back two data bytes.
-    if (i2cWaitReady(100) == HAL_OK) {
-        HAL_I2C_Master_Transmit(&hi2c3, SGTL5000_I2C_ADDRESS, txData, 2, HAL_MAX_DELAY);
-    }
-    if (i2cWaitReady(100) == HAL_OK) {
-        HAL_I2C_Master_Receive(&hi2c3, SGTL5000_I2C_ADDRESS, rxData, 2, HAL_MAX_DELAY);
-    }
+    // (finite timeouts: a stuck bus no longer hangs the main loop; a failed read returns 0, not stack garbage)
+    if ((i2cWaitReady(100) != HAL_OK) || (HAL_I2C_Master_Transmit(&hi2c3, SGTL5000_I2C_ADDRESS, txData, 2, kDacI2cTimeoutMs) != HAL_OK)) return 0;
+    if ((i2cWaitReady(100) != HAL_OK) || (HAL_I2C_Master_Receive(&hi2c3, SGTL5000_I2C_ADDRESS, rxData, 2, kDacI2cTimeoutMs) != HAL_OK)) return 0;
 
     // 3. DATA ASSEMBLY
     // Merge MSB/LSB to a single 16-bit value.
@@ -53,7 +53,7 @@ void Dac::writeRegisterFull(uint16_t reg, uint16_t data) {
     // 2. I2C WRITE
     // Transmit full write frame when bus is ready.
     if (i2cWaitReady(100) == HAL_OK) {
-        HAL_I2C_Master_Transmit(&hi2c3, SGTL5000_I2C_ADDRESS, txData, 4, HAL_MAX_DELAY);
+        HAL_I2C_Master_Transmit(&hi2c3, SGTL5000_I2C_ADDRESS, txData, 4, kDacI2cTimeoutMs);
     }
 }
 
@@ -69,12 +69,8 @@ uint16_t Dac::readRegisterMask(uint16_t reg, uint16_t mask, uint16_t shift) {
 
     // 2. I2C READ SEQUENCE
     // Request register, then receive 16-bit data.
-    if (i2cWaitReady(100) == HAL_OK) {
-        HAL_I2C_Master_Transmit(&hi2c3, SGTL5000_I2C_ADDRESS, txData, 2, HAL_MAX_DELAY);
-    }
-    if (i2cWaitReady(100) == HAL_OK) {
-        HAL_I2C_Master_Receive(&hi2c3, SGTL5000_I2C_ADDRESS, rxData, 2, HAL_MAX_DELAY);
-    }
+    if ((i2cWaitReady(100) != HAL_OK) || (HAL_I2C_Master_Transmit(&hi2c3, SGTL5000_I2C_ADDRESS, txData, 2, kDacI2cTimeoutMs) != HAL_OK)) return 0;
+    if ((i2cWaitReady(100) != HAL_OK) || (HAL_I2C_Master_Receive(&hi2c3, SGTL5000_I2C_ADDRESS, rxData, 2, kDacI2cTimeoutMs) != HAL_OK)) return 0;
 
     // 3. MASK EXTRACTION
     // Apply mask and right shift to return field value.
@@ -91,12 +87,9 @@ void Dac::writeRegisterMask(uint16_t reg, uint16_t mask, uint16_t shift, uint16_
     uint8_t rxData[2];
     txData[0] = (reg >> 8) & 0xFF;
     txData[1] = reg & 0xFF;
-    if (i2cWaitReady(100) == HAL_OK) {
-        HAL_I2C_Master_Transmit(&hi2c3, SGTL5000_I2C_ADDRESS, txData, 2, HAL_MAX_DELAY);
-    }
-    if (i2cWaitReady(100) == HAL_OK) {
-        HAL_I2C_Master_Receive(&hi2c3, SGTL5000_I2C_ADDRESS, rxData, 2, HAL_MAX_DELAY);
-    }
+    // a failed read must not be merged and written back: that wrote a random ANA_POWER / ANA_CTRL (pop, mute, power-down)
+    if ((i2cWaitReady(100) != HAL_OK) || (HAL_I2C_Master_Transmit(&hi2c3, SGTL5000_I2C_ADDRESS, txData, 2, kDacI2cTimeoutMs) != HAL_OK)) return;
+    if ((i2cWaitReady(100) != HAL_OK) || (HAL_I2C_Master_Receive(&hi2c3, SGTL5000_I2C_ADDRESS, rxData, 2, kDacI2cTimeoutMs) != HAL_OK)) return;
 
     // 2. FIELD PATCH
     // Clear target mask and write updated input bits.
@@ -108,7 +101,7 @@ void Dac::writeRegisterMask(uint16_t reg, uint16_t mask, uint16_t shift, uint16_
     // 3. MODIFIED VALUE WRITE
     // Send patched register value back to codec.
     if (i2cWaitReady(100) == HAL_OK) {
-        HAL_I2C_Master_Transmit(&hi2c3, SGTL5000_I2C_ADDRESS, txData, 4, HAL_MAX_DELAY);
+        HAL_I2C_Master_Transmit(&hi2c3, SGTL5000_I2C_ADDRESS, txData, 4, kDacI2cTimeoutMs);
     }
 }
 
@@ -544,6 +537,16 @@ void Dac::setLineoutVolume(uint8_t volume_) {
 
 void Dac::audioOn() {
     /// @brief Placeholder for enabling runtime audio output state.
+}
+
+void Dac::restartI2s() {
+    /// @brief Stops and restarts the full-duplex I2S DMA (after a DMA error or an rx overrun, which can shift the
+    /// word alignment for good): silence for a few milliseconds instead of until a reboot (2026-11-27).
+
+    HAL_I2S_DMAStop(&hi2s3);
+    memset(i2s_txBuffer, 0, sizeof(i2s_txBuffer));
+    __HAL_UNLOCK(&hi2s3);
+    HAL_I2SEx_TransmitReceive_DMA(&hi2s3, (uint16_t*)i2s_txBuffer, (uint16_t*)i2s_rxBuffer, I2S_TOTAL_BUFFER_SIZE);
 }
 
 void Dac::audioOff() {

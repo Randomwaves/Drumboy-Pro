@@ -41,6 +41,8 @@ extern SD_HandleTypeDef hsd2;
 void MX_SDMMC2_SD_Init(void);
 
 /* USER CODE BEGIN Prototypes */
+HAL_StatusTypeDef MX_SDMMC2_SD_TryInit(void);
+HAL_StatusTypeDef MX_SDMMC2_SD_TryInitRetry(uint32_t settle_ms);
 
 /* USER CODE END Prototypes */
 

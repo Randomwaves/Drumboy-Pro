@@ -69,7 +69,12 @@ void MX_USART1_UART_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN USART1_Init 2 */
-
+  /* MIDI IN: the 1-byte DMA is re-armed in the receive callback (priority 2). With the 16-byte RX FIFO on, bytes that
+     arrive while the audio interrupt runs wait in the FIFO instead of overrunning (ORE dropped them at high DSP load). */
+  if (HAL_UARTEx_EnableFifoMode(&huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
   /* USER CODE END USART1_Init 2 */
 
 }

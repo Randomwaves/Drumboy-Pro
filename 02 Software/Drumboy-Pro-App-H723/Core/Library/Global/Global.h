@@ -7,6 +7,9 @@
 #include <random>
 
 #include "Lfo.h"
+#include "lcd/LcdTypes.h"
+#include "ui/EncoderInput.h"
+#include "ui/Layout.h"
 #include "MCP23017.h"
 #include "Metronome.h"
 #include "fatfs.h"
@@ -22,13 +25,59 @@
 ////////////////////////////////////////////////////////////////////////////////
 
 const uint8_t kVersionMajor                         = 0x01;
-const uint8_t kVersionMinor                         = 0x01;
+const uint8_t kVersionMinor                         = 10;     // "V1.10"
+
+////////////////////////////////////////////////////////////////////////////////
+/* DSP step 1: layer playback from SDRAM -------------------------------------*/
+////////////////////////////////////////////////////////////////////////////////
+
+// Sample format in SDRAM (chosen at build time; the user compares them on the device):
+//   16 = signed 16-bit (2 bytes / sample)
+//   24 = signed 24-bit, packed little endian (3 bytes / sample)
+//   32 = 32-bit float, -1 .. 1 (4 bytes / sample, the format used before DSP step 1)
+// The sample region (14.4 MB up to the delay buffers) is split into kSampleSectorLibrarySize
+// sectors; a smaller format gives longer sectors (kSampleSize, see below).
+#define SAMPLE_STORE_BITS                           24
+
+// 1: only the layer voices (samples and synths) reach the output, dry (line-in, metronome, FILTER,
+// EFFECT, REVERB and the master EQ off); a test build for the voices. The output stage (mute,
+// master / pan, limiter, peak meter, soft clip) stays. 0: the full parallel DSP (ControllerAudio.cpp).
+#define DSP_LAYER_ONLY                              0
 
 ////////////////////////////////////////////////////////////////////////////////
 /* Application Address -------------------------------------------------------*/
 ////////////////////////////////////////////////////////////////////////////////
 
 #define APPLICATION_ADDRESS                         0x08020000U
+
+////////////////////////////////////////////////////////////////////////////////
+/* Cycle Counter (DWT) -------------------------------------------------------*/
+////////////////////////////////////////////////////////////////////////////////
+
+// Free-running core cycle counter for CPU-time measurement. The counter is started by
+// dwt_initialize() (below, called from Controller::initialize()). Reading it is a single
+// register load; wraps every ~7.8 s at 550 MHz, unsigned subtraction handles one wrap.
+
+#define CPU_CLOCK_MHZ                               550U
+
+// Random numbers for the sequencer / audio interrupts and the main loop: xorshift32, no allocation, no libc state.
+// (newlib-nano rand() mallocs on its first call and keeps shared state in _impure_ptr: called from the TIM15 and audio
+// interrupts it could corrupt the heap.) One state for every context: an interrupted update only changes which random
+// number comes out; xorshift never reaches 0 from a non-zero state.
+inline uint32_t rngNext() {
+    static uint32_t s = 2463534242u;
+    uint32_t x = s;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    s = x;
+    return x;
+}
+inline int rngRand() { return (int)(rngNext() & 0x7FFFFFFFu); }  // drop-in for rand(): 0 .. 2^31 - 1
+
+static inline uint32_t cycleNow() { return DWT->CYCCNT; }
+static inline uint32_t cycleSince(uint32_t start_) { return DWT->CYCCNT - start_; }
+static inline float cycleToUs(uint32_t cycles_) { return (float)cycles_ * (1.0f / (float)CPU_CLOCK_MHZ); }
 
 ////////////////////////////////////////////////////////////////////////////////
 /* Stm32 Constants -----------------------------------------------------------*/
@@ -43,10 +92,12 @@ const uint8_t kVersionMinor                         = 0x01;
 /* Global Functions ----------------------------------------------------------*/
 ////////////////////////////////////////////////////////////////////////////////
 
+#ifndef ALWAYSINLINE                                // also defined in common/lcd/LcdTypes.h
 #if defined(__GNUC__)
 #define ALWAYSINLINE                                __attribute__((always_inline)) inline
 #else
 #define ALWAYSINLINE __forceinline
+#endif
 #endif
 
 #define AUDIO_SAMPLE_RATE                           44100.0f
@@ -169,8 +220,23 @@ static void dwt_initialize() {
 }
 
 static inline uint32_t dwt_getMicros() {
-    // Standard formula: cycles / (cycles per microsecond)
-    return DWT_CYCCNT / (SystemCoreClock / 1000000);
+    // Monotonic microseconds that wrap only at 2^32 (71 minutes), so "now - last" is always
+    // right. Built from the HAL millisecond tick plus the position inside the current SysTick
+    // period. (The earlier DWT_CYCCNT / 550 wrapped every 7.8 s at a value that is not a power
+    // of two: one wrong interval per wrap for the sync-in tempo and the encoder timing.)
+    const uint32_t ticksPerUs = SystemCoreClock / 1000000;
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    uint32_t ms = HAL_GetTick();
+    uint32_t value = SysTick->VAL;  // counts down from LOAD to 0
+    // The period has rolled over but the tick interrupt has not run yet (masked here, or the
+    // caller is an interrupt above SysTick): count that millisecond.
+    if (SCB->ICSR & SCB_ICSR_PENDSTSET_Msk) {
+        value = SysTick->VAL;
+        ms += 1;
+    }
+    __set_PRIMASK(primask);
+    return (ms * 1000U) + ((SysTick->LOAD - value) / ticksPerUs);
 }
 
 static void delay_us(uint32_t us) {
@@ -304,7 +370,8 @@ static inline float atanFast(float phaseNorm) {
 
 /* RAM_D2 0x30000000 32KB ----------------------------------------------------*/
 
-// Reserved for raw_buffer (sdmmc dma)
+// Non-cacheable (MPU_Config in main.cpp): DMA buffers of I2S3 (i2s_rx / txBuffer), USART1 RX (midiRxData),
+// USART6 TX (txDmaBuf). NOLOAD: zeroed by the code, not the startup.
 
 /* RAM_D3 0x38000000 16KB ----------------------------------------------------*/
 
@@ -329,15 +396,125 @@ static inline float atanFast(float phaseNorm) {
 #define RAM_ICON_PLAY_PLAY_OFF_DATA_ADDRESS         0x38001666                  // 81 bytes
 #define RAM_ICON_PLAY_RECORD_OFF_DATA_ADDRESS       0x380016B7                  // 81 bytes
 
-/* SDRAM 0xC00000000 128MB ---------------------------------------------------*/
+/* SDRAM 0xC0000000 16 MB (128 Mbit), normal memory, D-cache write-back (MPU_Config) ---------*/
 
-#define RAM_INST_ADDRESS                            0xC0000000
 #define RAM_SAMPLE_ADDRESS                          0xC0000000
 
-const uint32_t kSampleSize                          = 240000;                   // 5.44 seconds
-const uint32_t kSampleByteSize                      = kSampleSize * 4;
+// Scratch for sorting the instrument / sample names while the libraries are scanned
+// (sd_getLibraries). It sits in the free gap between the chorus buffers and the images, not on
+// the sample sectors: the scan also runs when the card is re-inserted, with samples loaded.
+#define RAM_SORT_ADDRESS                            0xC0EA6000                  // 15.360.000, 1.128.000 bytes free up to the logo
 
-const uint8_t kSampleSectorLibrarySize              = 15;
+// Sample storage (SAMPLE_STORE_BITS above). Values are kept in the 24-bit domain (-8388608 ..
+// 8388607) while loading; read back as float in -1 .. 1.
+#if (SAMPLE_STORE_BITS == 16)
+const uint32_t kSampleBytes                         = 2;
+#elif (SAMPLE_STORE_BITS == 24)
+const uint32_t kSampleBytes                         = 3;
+#elif (SAMPLE_STORE_BITS == 32)
+const uint32_t kSampleBytes                         = 4;
+#else
+#error "SAMPLE_STORE_BITS must be 16, 24 or 32"
+#endif
+
+// Sample sectors: 10 layers (every layer can be SAMPLE or SYNTH; a SYNTH layer keeps its sample, so switching back
+// is instant) + 1 for the sample being loaded while the old one plays + 1 spare, so the tails of two replaced
+// samples can ring on when samples are changed one after another while playing (the loader takes the free sector
+// that was freed longest ago). 12 sectors since 2026-11-26 (was 8 sample layers + 3).
+const uint8_t kSampleSectorLibrarySize              = 12;
+// PLUCK lines of the 10 synth voices (Karplus-Strong, 2048 floats each) sit between the samples and the delay buffers
+// (DTCM has no room for 10 x 8 KB); the samples keep the rest of the old 14.4 MB region.
+const uint32_t kPluckVoiceCount                     = 10;                       // = kLayerLibrarySize (static_assert below)
+const uint32_t kPluckLineSize                       = 2048;                     // floats per voice (ControllerAudio kPluckLine)
+const uint32_t kPluckRegionBytes                    = kPluckVoiceCount * kPluckLineSize * 4;   // 81.920
+// The reverb's PREDELAY and SURROUND lines (2026-11-27: DTCM holds the second comb set of the true-stereo reverb)
+const uint32_t kRevLineBytes                        = 24576;                    // 4608 + 1024 floats, rounded to 32 bytes
+const uint32_t kSampleRegionBytes                   = 14400000 - kPluckRegionBytes - kRevLineBytes;  // RAM_SAMPLE_ADDRESS .. RAM_REVERB_ADDRESS
+// Sector length in samples, a multiple of 4 so every sector starts on a 4-byte boundary:
+// 16-bit 595.560 (13.5 s), 24-bit 397.040 (9.0 s), 32-bit 297.780 (6.8 s) at 44.1 kHz.
+const uint32_t kSampleSize                          = ((kSampleRegionBytes / (kSampleSectorLibrarySize * kSampleBytes)) / 4) * 4;
+const uint32_t kSampleByteSize                      = kSampleSize * kSampleBytes;
+static_assert((kSampleSectorLibrarySize * kSampleByteSize) <= kSampleRegionBytes, "sample sectors overlap the delay buffers");
+
+const float kSample24ToFloat                        = 1.0f / 8388608.0f;
+const float kSample16ToFloat                        = 1.0f / 32768.0f;
+
+// Stores one sample given in the 24-bit domain.
+ALWAYSINLINE void sampleWrite(uint32_t base_, uint32_t index_, int32_t s24_) {
+#if (SAMPLE_STORE_BITS == 16)
+    // rounded to 16 bits with TPDF dither (+-1 LSB): fades and tails keep no quantization distortion (loader / converter
+    // context, not the audio interrupt)
+    // (digital silence stays silence: NORMALIZE would lift the dither noise)
+    static uint32_t ditherSeed = 0x1234567u;
+    ditherSeed = (ditherSeed * 1664525u) + 1013904223u;
+    const int32_t d = (s24_ == 0) ? 0 : ((int32_t)((ditherSeed >> 8) & 0xFFu) - (int32_t)((ditherSeed >> 20) & 0xFFu));
+    int32_t s16 = (s24_ + 128 + d) >> 8;
+    if (s16 > 32767) s16 = 32767;
+    if (s16 < -32768) s16 = -32768;
+    *(volatile int16_t*)(base_ + (index_ * 2)) = (int16_t)s16;
+#elif (SAMPLE_STORE_BITS == 24)
+    volatile uint8_t* p = (volatile uint8_t*)(base_ + (index_ * 3));
+    p[0] = (uint8_t)(s24_);
+    p[1] = (uint8_t)(s24_ >> 8);
+    p[2] = (uint8_t)(s24_ >> 16);
+#else
+    *(volatile float*)(base_ + (index_ * 4)) = (float)s24_ * kSample24ToFloat;
+#endif
+}
+
+// Reads one sample as float (-1 .. 1).
+ALWAYSINLINE float sampleRead(uint32_t base_, uint32_t index_) {
+#if (SAMPLE_STORE_BITS == 16)
+    return (float)(*(volatile int16_t*)(base_ + (index_ * 2))) * kSample16ToFloat;
+#elif (SAMPLE_STORE_BITS == 24)
+    const volatile uint8_t* p = (const volatile uint8_t*)(base_ + (index_ * 3));
+    int32_t s = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+    s = (s << 8) >> 8;  // sign extend 24 -> 32 bits
+    return (float)s * kSample24ToFloat;
+#else
+    return *(volatile float*)(base_ + (index_ * 4));
+#endif
+}
+
+// Largest block for sampleReadBlock(): one I2S block at pitch 2.0 plus the interpolation span (the band-limited pitch-up
+// read: 13 samples each side at pitch 2.0, ControllerAudio kSincZ)
+const uint16_t kSampleBlockMax                      = 96;
+
+// Copies SDRAM bytes [addr_, addr_ + size_) into buf_ with aligned 32-bit reads and returns the
+// position of addr_ inside buf_. The SDRAM is normal cached memory now (MPU_Config); aligned word
+// reads are still the cheapest way (newlib-nano memcpy copies byte by byte, and before the MPU setup
+// the region was Device memory where unaligned access faults). Up to 3 bytes past the range are read.
+// buf_ must hold ((size_ + 6) / 4) + 1 words.
+ALWAYSINLINE const uint8_t* sdramReadWords(uint32_t addr_, uint32_t size_, uint32_t* buf_) {
+    const uint32_t first = addr_ & ~3UL;
+    const uint32_t words = ((addr_ - first) + size_ + 3) >> 2;
+    const volatile uint32_t* src = (const volatile uint32_t*)first;
+    for (uint32_t i = 0; i < words; i++) buf_[i] = src[i];
+    return (const uint8_t*)buf_ + (addr_ - first);
+}
+
+// Reads n_ consecutive samples (n_ <= kSampleBlockMax) as float: one word-aligned block read
+// from SDRAM, then conversion.
+ALWAYSINLINE void sampleReadBlock(uint32_t base_, uint32_t index_, float* out_, uint16_t n_) {
+    uint32_t raw[((kSampleBlockMax * kSampleBytes) + 6) / 4 + 1];
+    const uint8_t* p = sdramReadWords(base_ + (index_ * kSampleBytes), n_ * kSampleBytes, raw);
+#if (SAMPLE_STORE_BITS == 16)
+    for (uint16_t i = 0; i < n_; i++) {
+        int16_t v;
+        memcpy(&v, p + (i * 2), 2);
+        out_[i] = (float)v * kSample16ToFloat;
+    }
+#elif (SAMPLE_STORE_BITS == 24)
+    for (uint16_t i = 0; i < n_; i++) {
+        const uint8_t* q = p + (i * 3);
+        int32_t s = (int32_t)((uint32_t)q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16));
+        s = (s << 8) >> 8;
+        out_[i] = (float)s * kSample24ToFloat;
+    }
+#else
+    memcpy(out_, p, n_ * 4);  // local RAM to local RAM
+#endif
+}
 
 struct SampleSector {
     bool active = false;
@@ -346,9 +523,16 @@ struct SampleSector {
     bool playMode = false;
     bool writeMode = false;
     float normMultiplier = 1.0f;
+    float rate = 1.0f;                              // stored frame rate / 44.1 kHz: 48 kHz-family WAVs (8 / 16 / 24 / 48 / 96 / 192 kHz are stored at 48 kHz) 48000 / 44100
+    uint32_t freedSeq = 0;                          // order of release (layerInst_clearSampleSector): lower = freed earlier
 };
 
+#define RAM_REVERB_ADDRESS                          0xC0DA1A00                  // 14.293.504: reverb PREDELAY / SURROUND lines (kRevLineBytes)
+#define RAM_PLUCK_ADDRESS                           0xC0DA7A00                  // 14.318.080: synth PLUCK lines (kPluckRegionBytes)
 #define RAM_DELAY_ADDRESS                           0xC0DBBA00                  // 14.400.000
+static_assert((RAM_SAMPLE_ADDRESS + kSampleRegionBytes) == RAM_REVERB_ADDRESS, "sample region must end at the reverb lines");
+static_assert((RAM_REVERB_ADDRESS + kRevLineBytes) == RAM_PLUCK_ADDRESS, "reverb lines must end at the PLUCK lines");
+static_assert((RAM_PLUCK_ADDRESS + kPluckRegionBytes) == RAM_DELAY_ADDRESS, "PLUCK lines must end at the delay buffers");
 
 const uint32_t kDelaySize                           = 96000;
 const uint32_t kDelayByteSize                       = kDelaySize * 4;
@@ -365,6 +549,7 @@ const uint32_t kChorusByteSize                      = kChorusSize * 4;
 #define RAM_CHORUS_1                                RAM_CHORUS_ADDRESS + (1 * kChorusByteSize)
 
 #define RAM_IMAGE_LOGO_ADDRESS                      0xC0FB9640                  // 170px * 170px
+static_assert((RAM_CHORUS_ADDRESS + (2 * kChorusByteSize)) <= RAM_SORT_ADDRESS, "sort scratch overlaps the chorus buffers");
 #define RAM_IMAGE_LOGO_PALETTE_ADDRESS              0xC0FB9640                  // 128 bytes
 #define RAM_IMAGE_LOGO_DATA_ADDRESS                 0xC0FB9640 + 128            // 28.900 bytes
 
@@ -512,101 +697,7 @@ struct Sd {
 /* Lcd Constants -------------------------------------------------------------*/
 ////////////////////////////////////////////////////////////////////////////////
 
-#define LCD_DATA_GPIO_Port                          GPIOB
-
-#define LCD_CS_HIGH                                 LCD_CS_GPIO_Port->BSRR = LCD_CS_Pin
-#define LCD_CS_LOW                                  LCD_CS_GPIO_Port->BSRR = LCD_CS_Pin << 16U
-
-#define LCD_RS_HIGH                                 LCD_RS_GPIO_Port->BSRR = LCD_RS_Pin
-#define LCD_RS_LOW                                  LCD_RS_GPIO_Port->BSRR = LCD_RS_Pin << 16U
-
-#define LCD_WR_HIGH                                 LCD_WR_GPIO_Port->BSRR = LCD_WR_Pin
-#define LCD_WR_LOW                                  LCD_WR_GPIO_Port->BSRR = LCD_WR_Pin << 16U
-
-#define LCD_RD_HIGH                                 LCD_RD_GPIO_Port->BSRR = LCD_RD_Pin
-#define LCD_RD_LOW                                  LCD_RD_GPIO_Port->BSRR = LCD_RD_Pin << 16U
-
-#define LCD_RESET_HIGH                              LCD_RESET_GPIO_Port->BSRR = LCD_RESET_Pin
-#define LCD_RESET_LOW                               LCD_RESET_GPIO_Port->BSRR = LCD_RESET_Pin << 16U
-
-#define LCD_BL_HIGH                                 LCD_BL_GPIO_Port->BSRR = LCD_BL_Pin
-#define LCD_BL_LOW                                  LCD_BL_GPIO_Port->BSRR = LCD_BL_Pin << 16U
-
-#define LCD_RS_DATA                                 LCD_RS_GPIO_Port->BSRR = LCD_RS_Pin
-#define LCD_RS_CMD                                  LCD_RS_GPIO_Port->BSRR = LCD_RS_Pin << 16U
-
-#define LCD_WR_STROBE \
-    {                 \
-        LCD_WR_LOW;   \
-        LCD_WR_HIGH;  \
-    }
-
-/*----------------------------------------------------------------------------*/
-
-#define MADCTL_MY                                   0x80                        // Bottom to top
-#define MADCTL_MX                                   0x40                        // Right to left
-#define MADCTL_MV                                   0x20                        // Row/Column exchange
-#define MADCTL_ML                                   0x10                        // LCD refresh Bottom to top
-#define MADCTL_RGB                                  0x00                        // Red-Green-Blue pixel order
-#define MADCTL_BGR                                  0x08                        // Blue-Green-Red pixel order
-#define MADCTL_MH                                   0x04                        // LCD refresh right to left
-
-/*----------------------------------------------------------------------------*/
-
-const uint16_t kLCD_WIDTH                           = 540;
-const uint16_t kLCD_HEIGHT                          = 960;
-
-// R: 5 bit, G: 6 bit, B: 5bit
-// https://lvgl.io/tools/imageconverter
-// http://www.rinkydinkelectronics.com/calc_rgb565.php
-
-typedef enum {
-    RGB16 = 0x00,
-    RGB24 = 0x01,
-} RGBMode;
-
-typedef uint16_t RGB16Color;
-typedef uint32_t RGB24Color;
-
-struct RGB24RawColor {
-    uint8_t red;
-    uint8_t green;
-    uint8_t blue;
-};
-
-/*----------------------------------------------------------------------------*/
-
-const RGB16Color WHITE                              = 0xFFFF;
-const RGB16Color BLACK                              = 0x0000;
-const RGB16Color GRAY                               = 0x8C51;
-const RGB16Color YELLOW                             = 0xFFE0;
-const RGB16Color GREEN                              = 0x07E0;
-const RGB16Color CYAN                               = 0x07FF;
-const RGB16Color MAGENTA                            = 0xF81F;
-const RGB16Color BLUE                               = 0x001F;
-const RGB16Color RED                                = 0xF800;
-const RGB16Color ORANGE                             = 0xFD20;
-const RGB16Color PINK                               = 0xF81F;
-
-const RGB16Color GRAY_05                            = 0x0861;
-const RGB16Color GRAY_10                            = 0x18C3;
-const RGB16Color GRAY_15                            = 0x2124;
-const RGB16Color GRAY_20                            = 0x3186;
-const RGB16Color GRAY_25                            = 0x4208;
-const RGB16Color GRAY_30                            = 0x4A69;
-const RGB16Color GRAY_35                            = 0x5ACB;
-const RGB16Color GRAY_40                            = 0x632C;
-const RGB16Color GRAY_45                            = 0x738E;
-const RGB16Color GRAY_50                            = 0x8410;
-const RGB16Color GRAY_55                            = 0x8C71;
-const RGB16Color GRAY_60                            = 0x9CD3;
-const RGB16Color GRAY_65                            = 0xA534;
-const RGB16Color GRAY_70                            = 0xB596;
-const RGB16Color GRAY_75                            = 0xBDF7;
-const RGB16Color GRAY_80                            = 0xCE79;
-const RGB16Color GRAY_85                            = 0xDEDB;
-const RGB16Color GRAY_90                            = 0xE73C;
-const RGB16Color GRAY_95                            = 0xF79E;
+// LCD bus macros, panel size, RGB565 types / colors, LcdRotation / LcdFont / LcdAlign: common/lcd/LcdTypes.h
 
 /*----------------------------------------------------------------------------*/
 
@@ -618,31 +709,6 @@ const RGB16Color kLayerSelectedColor                = CYAN;
 const RGB16Color kMenuHLineColor                    = GRAY_50;
 const RGB16Color kMenuVLineColor                    = GRAY_50;
 
-/*----------------------------------------------------------------------------*/
-
-typedef enum {
-    PORTRAIT_0                                      = 0x00,
-    PORTRAIT_1                                      = 0x02,
-    LANDSCAPE_0                                     = 0x01,
-    LANDSCAPE_1                                     = 0x03
-} LcdRotation;
-
-/*----------------------------------------------------------------------------*/
-
-typedef enum {
-    FONT_05x07                                      = 0x00,
-    FONT_07x09                                      = 0x01,
-    FONT_10x14                                      = 0x02,
-    FONT_14x18                                      = 0x03
-} LcdFont;
-
-/*----------------------------------------------------------------------------*/
-
-typedef enum {
-    LEFT                                            = 0x00,
-    RIGHT                                           = 0x01,
-    CENTER                                          = 0x02
-} LcdAlign;
 
 /*----------------------------------------------------------------------------*/
 
@@ -650,6 +716,7 @@ const uint16_t kSongWidth                           = 623;
 const uint16_t kSongHeight                          = 9;
 const uint16_t kSongX                               = 305;
 const uint16_t kSongOffsetY                         = 9;
+const uint16_t kSongStepBarOffsetY                  = 20;   // SONG grid cursor line (gap between beats and beat dots)
 
 const uint16_t kPlayWidth                           = 623;
 const uint16_t kPlayHeight                          = 1;
@@ -693,6 +760,7 @@ const uint16_t kLimitAlertX                         = 285;
 const uint16_t kLimitAlertY                         = 110;
 
 const uint16_t kSdDataY                             = 440;
+const uint16_t kSdVersionY                          = (kImageLogoY + kImageLogoHeight + kSdDataY) / 2 - 3;   // boot: version centered between logo and SD text (y 394)
 
 /*----------------------------------------------------------------------------*/
 
@@ -734,6 +802,101 @@ const uint16_t kLayerLineWidth                      = 920;
 const uint16_t kLayerTextY[10]                      = {141, 172, 203, 234, 265, 296, 327, 358, 389, 420};
 const uint16_t kLayerTextNumberX                    = 30;
 const uint16_t kLayerTextInstX                      = 66;
+const uint16_t kLayerIconSourceX                    = kLayerBoxMuteX - 15 - 9;  // SYNTH mark (9 x 9 sine) before the M box, the gap of the boxes (185)
+
+/*----------------------------------------------------------------------------*/
+/* Center Panel (UI_REDESIGN.md section 1) */
+
+// Panel area / graph / info row geometry: common/ui/Layout.h
+const uint16_t kPanelLayerImageOffsetX              = kPanelX - kImageLayerX;   // layer image column at x = kPanelX
+
+typedef enum {
+    PANEL_NONE                                      = 0x00,
+    PANEL_MIXER                                     = 0x01,
+    PANEL_FILTER                                    = 0x02,
+    PANEL_EQ                                        = 0x03,
+    PANEL_EFFECT                                    = 0x04,
+    PANEL_REVERB                                    = 0x05,
+    PANEL_LFO                                       = 0x06,
+    PANEL_INST                                      = 0x07,
+    PANEL_RHYTHM                                    = 0x08,
+    PANEL_METRO                                     = 0x09,
+    PANEL_SYNC                                      = 0x0A,
+    PANEL_FLOW                                      = 0x0B,    // GLOBAL second view: LFO list and signal flow (2026-11-27)
+    PANEL_ABOUT                                     = 0x0C     // GLOBAL · ABOUT: long CENTER, over the whole layer area (2026-11-30)
+} PanelType;
+
+/* GLOBAL · ABOUT (long CENTER; 2026-11-30, user decisions after mockup tries) --------------------------------------
+   The whole layer area (x 20-939, y 131-439) and the M F S header: the boot logo centred between the screen edge and
+   the panel divider (x 305), on the right DRUMBOY PRO (Font_10x14 WHITE), RANDOMWAVES (CYAN) and two columns of five
+   rows (label GRAY_50 left, value WHITE right; Font_05x07): FIRMWARE, HARDWARE, PROCESSOR, RAM, AUDIO / SD CARD (used /
+   size with a 60 x 3 bar), SYNC IN, SYNC OUT, MIDI IN, MIDI OUT. Dotted GRAY_35 lines above and below the rows, a
+   GRAY_35 line between the columns. */
+// Hardware version (PA3, HW_VERSION; schematic Ver 10): Rtop 10K to 3V3, Rbot to GND; nothing fitted on board Ver 09
+// (PA3 open, ID 0). ID1 (1K) = board Ver 10, ID2 2.2K, ID3 4.7K, ID4 10K, ID5 22K, ID6 47K, ID7 100K.
+// The official names count from 1 (user, 2026-11-30): board Ver 09 = V1.00, Ver 10 = V2.00, ID n = V(n + 1).00.
+const float kHwIdRatio[8]                           = {0.0f, 0.0909f, 0.1803f, 0.3197f, 0.5f, 0.6875f, 0.8246f, 0.9091f};  // Rbot / (10K + Rbot)
+const uint8_t kHwVersionBase                        = 1;    // ID 0 (PA3 open) = V1.00
+// SDRAM part by hardware (GLOBAL · ABOUT RAM row): V1.00 (board Ver 09) ISSI IS42S16800J, V2.00 (Ver 10) and later
+// Winbond W9812G6KH; both 16 MB with the same FMC settings
+const char kHwRamPart[2][20]                        = {"IS42S16800J 16MB", "W9812G6KH 16MB"};
+const uint16_t kAboutLogoX                          = 66;   // the logo's visible part (bitmap x 10-162, y 4-168) on x 152 / y 285
+const uint16_t kAboutLogoY                          = 199;
+const uint16_t kAboutTextX                          = 330;
+const uint16_t kAboutTextRightX                     = 903;
+const uint16_t kAboutTitleY                         = 198;
+const uint16_t kAboutColumnX[2]                     = {330, 638};
+const uint16_t kAboutColumnRightX[2]                = {595, 903};
+const uint16_t kAboutRowY                           = 262;
+const uint16_t kAboutRowPitch                       = 22;
+const uint8_t kAboutRows                            = 5;
+const uint16_t kAboutDividerX                       = 616;
+const uint8_t kAboutIoRow                            = 6;    // SYNC IN, SYNC OUT, MIDI IN, MIDI OUT: rows 6-9
+const uint8_t kAboutIoValueLen                       = 16;   // their values padded to 16 characters on a refresh ("NOTE+SYNC CH 16" = 15)
+const uint16_t kAboutSdBarX                         = 710;
+const uint16_t kAboutSdBarWidth                     = 60;
+const uint16_t kAboutHeaderX                        = 200;  // the M F S header of the layer list (Image_Menu_A x 212-268, y 110-118)
+const uint16_t kAboutHeaderY                        = 104;
+const uint16_t kAboutHeaderWidth                    = 80;
+const uint16_t kAboutHeaderHeight                   = 20;
+
+/* GLOBAL DSP view (GLOBAL pressed again in GLOBAL; 2026-11-27, user decisions; Drumboy's own layout after a try at the
+   Synthgirl scale): the whole panel area (x 319-903, y 131-439). Every box framed, its title (Font_05x07 CYAN) 13 px
+   above it, the value inside top left; LFOs 2 x 5 framed under one "LFO" title, a dotted divider, then
+   FIL 1 / FIL 2 -> EFF 1 / EFF 2 / REVERB (separate boxes, in / out bus) -> EQ -> MIX, centred on y 292. */
+const uint16_t kFlowMidY                            = 292;
+const uint16_t kFlowBoxW                            = 86;
+const uint16_t kFlowCaptionGap                      = 13;                       // title row above a box
+const RGB16Color kFlowOffColor                      = GRAY_35;                  // frame and curve of an off box or LFO (2026-12-04, user decision)
+const uint16_t kFlowLfoX[2]                         = {319, 399};               // LFO 01-05 / 06-10
+const uint16_t kFlowLfoTop                          = 160;                      // "LFO" title at y 147
+const uint16_t kFlowLfoW                            = 74;
+const uint16_t kFlowLfoH                            = 48;
+const uint16_t kFlowLfoPitch                        = 54;                       // 5 rows: y 160-424
+const uint16_t kFlowDividerX                        = 483;
+const uint16_t kFlowFilX                            = 494;
+const uint16_t kFlowFilH                            = 86;                       // FIL 1 y 195, FIL 2 y 303 (square at most: user)
+const uint16_t kFlowFilGap                          = 22;
+const uint16_t kFlowBusInX                          = 592;
+const uint16_t kFlowFxX                             = 604;
+const uint16_t kFlowFxH                             = 72;                       // EFF 1 y 162, EFF 2 y 256, REVERB y 350
+const uint16_t kFlowFxGap                           = 22;
+const uint16_t kFlowBusOutX                         = 702;
+const uint16_t kFlowEqX                             = 716;
+const uint16_t kFlowMixX                            = 816;
+const uint16_t kFlowEqH                             = 86;                       // EQ, MIX: y 249-334 (square)
+const uint8_t kFlowLabelLen                          = 8;                        // value text in a box: fixed width, covers the previous one
+const uint16_t kFlowColumnMax                       = 64;                       // tallest graph column (boxes 59, LFO waves 22)
+
+/*----------------------------------------------------------------------------*/
+/* Status Box (UI_REDESIGN.md section 1b) — replaces the old '::' icon */
+// Geometry: common/ui/Layout.h
+
+
+/*----------------------------------------------------------------------------*/
+/* Menu Tab Value Bar (UI_REDESIGN.md section 2) */
+// Geometry: common/ui/Layout.h
+
 
 /*----------------------------------------------------------------------------*/
 
@@ -759,76 +922,8 @@ const uint8_t kBeatGraphBeatHeight                  = 55;
 
 /*----------------------------------------------------------------------------*/
 
-const uint16_t kMenuLineX[]                         = {130, 305, 480, 655, 130, 305, 480, 655};
-const uint16_t kMenuLineY[]                         = {29, 29, 29, 29, 451, 451, 451, 451};
-const uint16_t kMenuLineHeight                      = 60;
 
-const uint16_t kMenuHeaderX[]                       = {144, 319, 494, 669, 144, 319, 494, 669};
-const uint16_t kMenuHeaderY[]                       = {34, 34, 34, 34, 456, 456, 456, 456};
-
-const uint16_t kMenuDataX[]                         = {293, 468, 643, 818, 293, 468, 643, 818};
-const uint16_t kMenuDataY[]                         = {75, 75, 75, 75, 497, 497, 497, 497};
-
-const uint16_t kMenuSelectX[]                       = {144, 319, 494, 669, 144, 319, 494, 669};
-const uint16_t kMenuSelectY[]                       = {74, 74, 74, 74, 496, 496, 496, 496};
-
-const uint16_t kMenuEncoderBoxX[]                   = {293 - 8, 468 - 8, 643 - 8, 818 - 8, 293 - 8, 468 - 8, 643 - 8, 818 - 8};
-const uint16_t kMenuEncoderBoxY[]                   = {34, 34, 34, 34, 456, 456, 456, 456};
-
-const uint16_t kMenuFileBoxX[]                      = {293 - 25, 469 - 25, 643 - 25, 818 - 25, 293 - 25, 469 - 25, 643 - 25, 818 - 25};
-const uint16_t kMenuFileBoxY[]                      = {34, 34, 34, 34, 456, 456, 456, 456};
-
-const uint16_t kMenuTextBoxX[]                      = {293 - 18, 469 - 18, 643 - 18, 818 - 18, 293 - 18, 469 - 18, 643 - 18, 818 - 18};
-const uint16_t kMenuTextBoxY[]                      = {34, 34, 34, 34, 456, 456, 456, 456};
-
-const uint16_t kMenuSignBoxX[]                      = {293, 468, 643, 818, 293, 468, 643, 818};
-const uint16_t kMenuSignBoxY[]                      = {55, 55, 55, 55, 477, 477, 477, 477};
-
-const uint16_t kMenuNumX                            = 110;
-const uint16_t kMenuNumY                            = 34;
-
-const uint16_t kMenuHeaderWidth                     = 90;
-const uint16_t kMenuHeaderHeight                    = 9;
-
-const uint16_t kMenuDataWidth                       = 90;
-const uint16_t kMenuDataHeight                      = 9;
-
-const uint16_t kMenuEncoderBoxWidth                 = 7;
-const uint16_t kMenuEncoderBoxHeight                = 7;
-
-const uint16_t kMenuFileBoxWidth                    = 7;
-const uint16_t kMenuFileBoxHeight                   = 7;
-
-const uint16_t kMenuTextBoxWidth                    = 48;
-const uint16_t kMenuTextBoxHeight                   = 7;
-
-const uint16_t kMenuSignBoxWidth                    = 56;
-const uint16_t kMenuSignBoxHeight                   = 7;
-
-const uint16_t kMenuIconLeftX                       = 75;
-const uint16_t kMenuIconLeftY                       = 52;
-
-const uint16_t kMenuIconRightX                      = 886;
-const uint16_t kMenuIconRightY                      = 52;
-
-const uint8_t kMinMenu4Tab                          = 0;
-const uint8_t kMaxMenu4Tab                          = 3;
-
-const uint8_t kMinMenu8Tab                          = 0;
-const uint8_t kMaxMenu8Tab                          = 7;
-
-const uint8_t kMenuHeaderTextSize                   = 10;
-const uint8_t kMenuDataTextSize                     = 10;
-const uint8_t kMenuTextBoxTextSize                  = 8;
-const uint8_t kMenuNumberTextSize                   = 2;
-
-const uint8_t kMenuHeaderShortTextSize              = 4;
-const uint8_t kMenuDataShortTextSize                = 4;
-
-const uint8_t kMenuSignTextSize                     = 3;
-
-const uint8_t kTextBoxWidth                         = 29;
-const uint8_t kTextBoxHeight                        = 14;
+// Menu tab geometry (lines, header / value / sign / select positions, text sizes): common/ui/Layout.h
 
 const RGB16Color kGlobalMenuHeaderColor             = CYAN;
 const RGB16Color kLocalMenuHeaderColor              = CYAN;
@@ -847,12 +942,21 @@ const char kHeaderCurve[]                           = "CURVE     ";
 const char kHeaderCutoff[]                          = "CUTOFF    ";
 const char kHeaderDamping[]                         = "DAMPING   ";
 const char kHeaderDecay[]                           = "DECAY     ";
+const char kHeaderSongType[]                        = "SONG TYPE ";
+const char kHeaderFillType[]                        = "FILL TYPE ";
+const char kHeaderAttack[]                          = "ATTACK    ";
+const char kHeaderHumanize[]                        = "HUMANIZE  ";
+const char kHeaderFilter1[]                         = "FILTER 1  ";
+const char kHeaderFilter2[]                         = "FILTER 2  ";
+const char kHeaderEffect1[]                         = "EFFECT 1  ";
+const char kHeaderEffect2[]                         = "EFFECT 2  ";
 const char kHeaderDepth[]                           = "DEPTH     ";
 const char kHeaderDirection[]                       = "DIRECTION ";
 const char kHeaderDry[]                             = "DRY       ";
 const char kHeaderDrive[]                           = "DRIVE     ";
 const char kHeaderEffect[]                          = "EFFECT    ";
 const char kHeaderEnd[]                             = "END       ";
+const char kHeaderEnv[]                             = "ENV       ";
 const char kHeaderEq[]                              = "PARAM EQ  ";
 const char kHeaderFeedback[]                        = "FEEDBACK  ";
 const char kHeaderFill[]                            = "FILL      ";
@@ -873,10 +977,12 @@ const char kHeaderMetronome[]                       = "METRONOME ";
 const char kHeaderMidiIn[]                          = "MIDI IN   ";
 const char kHeaderMidiOut[]                         = "MIDI OUT  ";
 const char kHeaderMix[]                             = "MIX       ";
+const char kHeaderLowCut[]                          = "LOW CUT   ";
 const char kHeaderNew[]                             = "NEW       ";
 const char kHeaderPan[]                             = "PAN       ";
 const char kHeaderPattern[]                         = "PATTERN   ";
 const char kHeaderPhase[]                           = "PHASE     ";
+const char kHeaderShape[]                           = "SHAPE     ";
 const char kHeaderPitch[]                           = "PITCH     ";
 const char kHeaderPlay[]                            = "PLAY      ";
 const char kHeaderPeak1[]                           = "PEAK-1    ";
@@ -886,6 +992,7 @@ const char kHeaderPeak4[]                           = "PEAK-4    ";
 const char kHeaderPredelay[]                        = "PREDELAY  ";
 const char kHeaderPrecount[]                        = "PRECOUNT  ";
 const char kHeaderRate[]                            = "RATE      ";
+const char kHeaderJitter[]                          = "JITTER    ";
 const char kHeaderResolution[]                      = "RESOLUTION";
 const char kHeaderResonance[]                       = "RESONANCE";
 const char kHeaderReverb[]                          = "REVERB    ";
@@ -1066,6 +1173,7 @@ struct Keyboard {
     bool encKeyPress                                = false;
 
     bool shiftKeyPress                              = false;
+    bool clearKeyPress                              = false;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1121,8 +1229,8 @@ typedef enum {
     ENC_FILTER_0_FREQ                               = 0x18,
     ENC_FILTER_0_RESON                              = 0x19,
     ENC_FILTER_0_DRIVE                              = 0x1A,
-    ENC_FILTER_0_DRY                                = 0x1B,
-    ENC_FILTER_0_WET                                = 0x1C,
+    ENC_FILTER_0_ENV                                = 0x1B,
+    ENC_FILTER_0_MIX                                = 0x1C,
 
     ENC_FILTER_1_ACTIVE                             = 0x1D,
     ENC_FILTER_1_TYPE                               = 0x1E,
@@ -1130,8 +1238,8 @@ typedef enum {
     ENC_FILTER_1_FREQ                               = 0x20,
     ENC_FILTER_1_RESON                              = 0x21,
     ENC_FILTER_1_DRIVE                              = 0x22,
-    ENC_FILTER_1_DRY                                = 0x23,
-    ENC_FILTER_1_WET                                = 0x24,
+    ENC_FILTER_1_ENV                                = 0x23,
+    ENC_FILTER_1_MIX                                = 0x24,
 
     ENC_EQ_ACTIVE                                   = 0x25,
     ENC_EQ_Q                                        = 0x26,
@@ -1166,8 +1274,8 @@ typedef enum {
     ENC_REVERB_DAMPING                              = 0x40,
     ENC_REVERB_PREDELAY                             = 0x41,
     ENC_REVERB_SURROUND                             = 0x42,
-    ENC_REVERB_DRY                                  = 0x43,
-    ENC_REVERB_WET                                  = 0x44,
+    ENC_REVERB_LOWCUT                               = 0x43,                     // was DRY
+    ENC_REVERB_MIX                                  = 0x44,                     // was WET
 
     ENC_LFO_ACTIVE                                  = 0x45,
     ENC_LFO_TYPE                                    = 0x46,
@@ -1176,33 +1284,70 @@ typedef enum {
     ENC_LFO_INVERT                                  = 0x49,
     ENC_LFO_DEPTH                                   = 0x4A,
 
+    // INST-1 · SAMPLE (LAYER_INST_0_MENU) and INST-2 · MIX (LAYER_INST_1_MENU), UI_REDESIGN.md 6
     ENC_INST_0_INST                                 = 0x4B,
     ENC_INST_0_SAMPLE                               = 0x4C,
     ENC_INST_0_LEVEL                                = 0x4D,
     ENC_INST_0_PITCH                                = 0x4E,
-    ENC_INST_0_DIRECT                               = 0x4F,
-    ENC_INST_0_RESOL                                = 0x50,
-
-    ENC_INST_1_INST                                 = 0x51,
-    ENC_INST_1_SAMPLE                               = 0x52,
-    ENC_INST_1_START                                = 0x53,
-    ENC_INST_1_END                                  = 0x54,
-    ENC_INST_1_TIMING                               = 0x55,
-    ENC_INST_1_PROB                                 = 0x56,
-
-    ENC_INST_2_INST                                 = 0x57,
-    ENC_INST_2_SAMPLE                               = 0x58,
-    ENC_INST_2_EQ                                   = 0x59,
-    ENC_INST_2_FILTER                               = 0x5A,
-    ENC_INST_2_EFFECT                               = 0x5B,
-    ENC_INST_2_REVERB                               = 0x5C,
+    ENC_INST_0_START                                = 0x4F,
+    ENC_INST_0_END                                  = 0x50,
+    ENC_INST_0_ATTACK                               = 0x51,
+    ENC_INST_0_DECAY                                = 0x52,
+    ENC_INST_1_DIRECT                               = 0x53,
+    ENC_INST_1_PROB                                 = 0x54,
+    ENC_INST_1_HUMANIZE                             = 0x55,
+    ENC_INST_1_REVERB                               = 0x56,
+    ENC_INST_1_FILTER1                              = 0x57,
+    ENC_INST_1_FILTER2                              = 0x58,
+    ENC_INST_1_EFFECT1                              = 0x59,
+    ENC_INST_1_EFFECT2                              = 0x5A,
+    ENC_SYNTH_KIND                                  = 0x5B,                     // synth layers: DRUM / MELODIC
+    ENC_SYNTH_TYPE                                  = 0x5C,                     // synth engine
 
     ENC_SONG_FILL                                   = 0x5D,
     ENC_SONG_PATTERN                                = 0x5E,
     ENC_SONG_TIMING                                 = 0x5F,
     ENC_SONG_VELOCITY                               = 0x60,
 
-    ENC_FNC_NONE                                    = 0x61
+    ENC_LFO_SHAPE                                   = 0x61,                     // added at the end: earlier values unchanged
+    ENC_LFO_JITTER                                  = 0x62,
+    ENC_SONG_TYPE                                   = 0x63,                     // FINE / STEP
+    ENC_SYNTH_PARAM                                 = 0x64,                     // synth engine A-D
+    ENC_SONG_NOTE                                   = 0x65,                     // melodic synth: NOTE (ADD: GATE)
+    ENC_SONG_CHORD                                  = 0x66,                     // CHORD (was GATE until 2026-11-27)
+    ENC_SONG_ARP                                    = 0x67,                     // ARP TYPE
+    ENC_SONG_RATE                                   = 0x68,                     // ARP RATE
+    ENC_RHYTHM_SWING                                = 0x69,                     // RHYTHM / METRONOME / SYNC 8 tabs
+    ENC_RHYTHM_SWINGGRID                            = 0x6A,
+    ENC_RHYTHM_LOOPSTART                            = 0x6B,
+    ENC_RHYTHM_LOOPEND                              = 0x6C,
+    ENC_METRO_ACCENT                                = 0x6D,
+    ENC_METRO_RATE                                  = 0x6E,
+    ENC_METRO_PITCH                                 = 0x6F,
+    ENC_METRO_REVERB                                = 0x70,
+    ENC_IO_SYNCINPPQN                               = 0x71,
+    ENC_IO_SYNCOUTPPQN                              = 0x72,
+    ENC_IO_MIDIINCHANNEL                            = 0x73,
+    ENC_IO_MIDIOUTCHANNEL                           = 0x74,
+    ENC_SONG_CURVE                                  = 0x75,                     // fill VELOCITY curve (was LENGTH, then the layer SWING until 2026-11-27)
+    ENC_SONG_RANGE                                  = 0x76,                     // melodic RANGE (was the cursor step until 2026-11-27)
+    ENC_SONG_BEAT                                   = 0x77,                     // SONG encoders 3 and 4: previous / next beat
+
+    ENC_FNC_NONE                                    = 0x78,
+
+    // GLOBAL only (2026-11-27): ACTIVE of one LFO each (LFO menu ACTIVE works on the selected LFO); after
+    // ENC_FNC_NONE so the stored "empty" value 0x78 keeps its meaning
+    ENC_LFO_0_ACTIVE                                = 0x79,
+    ENC_LFO_1_ACTIVE                                = 0x7A,
+    ENC_LFO_2_ACTIVE                                = 0x7B,
+    ENC_LFO_3_ACTIVE                                = 0x7C,
+    ENC_LFO_4_ACTIVE                                = 0x7D,
+    ENC_LFO_5_ACTIVE                                = 0x7E,
+    ENC_LFO_6_ACTIVE                                = 0x7F,
+    ENC_LFO_7_ACTIVE                                = 0x80,
+    ENC_LFO_8_ACTIVE                                = 0x81,
+    ENC_LFO_9_ACTIVE                                = 0x82,
+    ENC_SONG_TUNE                                   = 0x83                      // SONG fill layers: beat TUNE -12 .. +12 (2026-11-27)
 } EncoderFunc;
 
 const EncoderFunc encoderLocalFunction[][8] = {
@@ -1217,15 +1362,15 @@ const EncoderFunc encoderLocalFunction[][8] = {
     // MIXER_MENU = 0x04
     {ENC_MIXER_MASTERVOLUME, ENC_MIXER_HPVOLUME, ENC_MIXER_LOVOLUME, ENC_MIXER_LIVOLUME, ENC_MIXER_LIMIXERIN, ENC_MIXER_PAN, ENC_MIXER_LIMITER, ENC_MIXER_NORMALIZE},
     // RHYTHM_MENU = 0x05
-    {ENC_RHYTHM_TEMPO, ENC_RHYTHM_MEASURE, ENC_RHYTHM_BAR, ENC_RHYTHM_QUANTIZE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE},
+    {ENC_RHYTHM_TEMPO, ENC_RHYTHM_MEASURE, ENC_RHYTHM_BAR, ENC_RHYTHM_QUANTIZE, ENC_RHYTHM_SWING, ENC_RHYTHM_SWINGGRID, ENC_RHYTHM_LOOPSTART, ENC_RHYTHM_LOOPEND},
     // METRO_MENU = 0x06
-    {ENC_METRO_ACTIVE, ENC_METRO_PRECOUNT, ENC_METRO_SAMPLE, ENC_METRO_VOLUME, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE},
+    {ENC_METRO_ACTIVE, ENC_METRO_PRECOUNT, ENC_METRO_SAMPLE, ENC_METRO_VOLUME, ENC_METRO_ACCENT, ENC_METRO_RATE, ENC_METRO_PITCH, ENC_METRO_REVERB},
     // IO_MENU = 0x07
-    {ENC_IO_SYNCIN, ENC_IO_SYNCOUT, ENC_IO_MIDIIN, ENC_IO_MIDIOUT, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE},
+    {ENC_IO_SYNCIN, ENC_IO_SYNCINPPQN, ENC_IO_SYNCOUT, ENC_IO_SYNCOUTPPQN, ENC_IO_MIDIIN, ENC_IO_MIDIINCHANNEL, ENC_IO_MIDIOUT, ENC_IO_MIDIOUTCHANNEL},
     // FILTER_0_MENU = 0x08
-    {ENC_FILTER_0_ACTIVE, ENC_FILTER_0_TYPE, ENC_FILTER_0_SLOPE, ENC_FILTER_0_FREQ, ENC_FILTER_0_RESON, ENC_FILTER_0_DRIVE, ENC_FILTER_0_DRY, ENC_FILTER_0_WET},
+    {ENC_FILTER_0_ACTIVE, ENC_FILTER_0_TYPE, ENC_FILTER_0_SLOPE, ENC_FILTER_0_DRIVE, ENC_FILTER_0_FREQ, ENC_FILTER_0_RESON, ENC_FILTER_0_ENV, ENC_FILTER_0_MIX},
     // FILTER_1_MENU = 0x09
-    {ENC_FILTER_1_ACTIVE, ENC_FILTER_1_TYPE, ENC_FILTER_1_SLOPE, ENC_FILTER_1_FREQ, ENC_FILTER_1_RESON, ENC_FILTER_1_DRIVE, ENC_FILTER_1_DRY, ENC_FILTER_1_WET},
+    {ENC_FILTER_1_ACTIVE, ENC_FILTER_1_TYPE, ENC_FILTER_1_SLOPE, ENC_FILTER_1_DRIVE, ENC_FILTER_1_FREQ, ENC_FILTER_1_RESON, ENC_FILTER_1_ENV, ENC_FILTER_1_MIX},
     // EQ_MENU = 0x0A
     {ENC_EQ_ACTIVE, ENC_EQ_Q, ENC_EQ_LOWSHELF, ENC_EQ_HIGHSHELF, ENC_EQ_PEAK0, ENC_EQ_PEAK1, ENC_EQ_PEAK2, ENC_EQ_PEAK3},
     // EFFECT_0_MENU = 0x0B
@@ -1233,17 +1378,17 @@ const EncoderFunc encoderLocalFunction[][8] = {
     // EFFECT_1_MENU = 0x0C
     {ENC_EFFECT_1_ACTIVE, ENC_EFFECT_1_TYPE, ENC_EFFECT_1_PARAM_A, ENC_EFFECT_1_PARAM_B, ENC_EFFECT_1_PARAM_C, ENC_EFFECT_1_PARAM_D, ENC_EFFECT_1_PARAM_E, ENC_EFFECT_1_PARAM_F},
     // REVERB_MENU = 0x0D
-    {ENC_REVERB_ACTIVE, ENC_REVERB_SIZE, ENC_REVERB_DECAY, ENC_REVERB_DAMPING, ENC_REVERB_PREDELAY, ENC_REVERB_SURROUND, ENC_REVERB_DRY, ENC_REVERB_WET},
+    {ENC_REVERB_ACTIVE, ENC_REVERB_SIZE, ENC_REVERB_DECAY, ENC_REVERB_DAMPING, ENC_REVERB_PREDELAY, ENC_REVERB_SURROUND, ENC_REVERB_LOWCUT, ENC_REVERB_MIX},
     // LFO_MENU = 0x0E
-    {ENC_LFO_ACTIVE, ENC_LFO_TYPE, ENC_FNC_OFF, ENC_FNC_OFF, ENC_LFO_RATE, ENC_LFO_PHASE, ENC_LFO_INVERT, ENC_LFO_DEPTH},
+    {ENC_LFO_ACTIVE, ENC_LFO_TYPE, ENC_LFO_RATE, ENC_LFO_PHASE, ENC_LFO_SHAPE, ENC_LFO_JITTER, ENC_LFO_INVERT, ENC_LFO_DEPTH},
     // LAYER_INST_0_MENU = 0x0F
-    {ENC_INST_0_INST, ENC_INST_0_SAMPLE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_INST_0_LEVEL, ENC_INST_0_PITCH, ENC_INST_0_DIRECT, ENC_INST_0_RESOL},
+    {ENC_INST_0_INST, ENC_INST_0_SAMPLE, ENC_INST_0_LEVEL, ENC_INST_0_PITCH, ENC_INST_0_START, ENC_INST_0_END, ENC_INST_0_ATTACK, ENC_INST_0_DECAY},
     // LAYER_INST_1_MENU = 0x10
-    {ENC_INST_1_INST, ENC_INST_1_SAMPLE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_INST_1_START, ENC_INST_1_END, ENC_INST_1_TIMING, ENC_INST_1_PROB},
+    {ENC_INST_1_DIRECT, ENC_INST_1_PROB, ENC_INST_1_HUMANIZE, ENC_INST_1_REVERB, ENC_INST_1_FILTER1, ENC_INST_1_FILTER2, ENC_INST_1_EFFECT1, ENC_INST_1_EFFECT2},
     // LAYER_INST_2_MENU = 0x11
-    {ENC_INST_2_INST, ENC_INST_2_SAMPLE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_INST_2_EQ, ENC_INST_2_FILTER, ENC_INST_2_EFFECT, ENC_INST_2_REVERB},
+    {ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE},  // unused (INST has 2 pages)
     // LAYER_SONG_MENU = 0x12
-    {ENC_SONG_FILL, ENC_SONG_PATTERN, ENC_FNC_NONE, ENC_FNC_NONE, ENC_SONG_TIMING, ENC_SONG_VELOCITY, ENC_FNC_NONE, ENC_FNC_NONE},
+    {ENC_SONG_VELOCITY, ENC_SONG_TUNE, ENC_SONG_BEAT, ENC_SONG_BEAT, ENC_SONG_TYPE, ENC_SONG_FILL, ENC_SONG_PATTERN, ENC_SONG_CURVE},  // top LEVEL · TUNE, bottom S-GRID · F-TYPE · F-STYLE · F-CURVE (ADD: F-TIME)
     // TEST_MENU = 0x13
     {ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE}};
 
@@ -1251,125 +1396,166 @@ struct EncoderFuncData {
     EncoderFunc function;
     EncoderRes resolution;
     char funcHeader[kMenuHeaderTextSize + 1];
-    char menuHeader[7];
+    char menuHeader[kMenuHeaderTextSize + 1];
     char sign[4];
     bool active;
 };
 
 const EncoderFuncData kEncoderFuncDataLibrary[] = {
-    {ENC_FNC_NONE,            ENC_RES_F, "----------", "      ", "   ", true},
+    {ENC_FNC_NONE,            ENC_RES_F, "----------", "          ", "   ", true},
 
-    {ENC_MIXER_MASTERVOLUME,  ENC_RES_F, "MAS-VOL   ", "MIXER ", "   ", true},
-    {ENC_MIXER_HPVOLUME,      ENC_RES_F, "HP-VOL    ", "MIXER ", " DB", true},
-    {ENC_MIXER_LOVOLUME,      ENC_RES_F, "LO-VOL    ", "MIXER ", " DB", true},
-    {ENC_MIXER_LIVOLUME,      ENC_RES_F, "LI-VOL    ", "MIXER ", " DB", true},
-    {ENC_MIXER_LIMIXERIN,     ENC_RES_M, "LI-IN     ", "MIXER ", "   ", true},
-    {ENC_MIXER_PAN,           ENC_RES_F, "PAN       ", "MIXER ", " LR", true},
-    {ENC_MIXER_LIMITER,       ENC_RES_F, "LIMITER   ", "MIXER ", " DB", true},
-    {ENC_MIXER_NORMALIZE,     ENC_RES_S, "NORMALIZE ", "MIXER ", "   ", true},
+    {ENC_MIXER_MASTERVOLUME,  ENC_RES_F, "MASTER    ", "MIXER     ", "   ", true},
+    {ENC_MIXER_HPVOLUME,      ENC_RES_F, "HEADPHONE ", "MIXER     ", " DB", true},
+    {ENC_MIXER_LOVOLUME,      ENC_RES_F, "LINE OUT  ", "MIXER     ", " DB", true},
+    {ENC_MIXER_LIVOLUME,      ENC_RES_F, "LINE IN   ", "MIXER     ", " DB", true},
+    {ENC_MIXER_LIMIXERIN,     ENC_RES_M, "LINE ROUTE", "MIXER     ", "   ", true},
+    {ENC_MIXER_PAN,           ENC_RES_F, "PAN       ", "MIXER     ", " LR", true},
+    {ENC_MIXER_LIMITER,       ENC_RES_F, "LIMITER   ", "MIXER     ", " DB", true},
+    {ENC_MIXER_NORMALIZE,     ENC_RES_S, "NORMALIZE ", "MIXER     ", "   ", true},
 
-    {ENC_RHYTHM_TEMPO,        ENC_RES_F, "TEMPO     ", "RHYTHM", "   ", true},
-    {ENC_RHYTHM_MEASURE,      ENC_RES_M, "MEASURE   ", "RHY   ", "   ", false},
-    {ENC_RHYTHM_BAR,          ENC_RES_M, "BAR       ", "RHY   ", "   ", false},
-    {ENC_RHYTHM_QUANTIZE,     ENC_RES_M, "QUANTIZE  ", "RHY   ", "   ", false},
+    {ENC_RHYTHM_TEMPO,        ENC_RES_F, "TEMPO     ", "RHYTHM    ", "   ", true},
+    {ENC_RHYTHM_MEASURE,      ENC_RES_M, "MEASURE   ", "RHYTHM    ", "   ", false},
+    {ENC_RHYTHM_BAR,          ENC_RES_M, "BAR       ", "RHYTHM    ", "   ", false},
+    {ENC_RHYTHM_QUANTIZE,     ENC_RES_M, "QUANTIZE  ", "RHYTHM    ", "   ", false},
 
-    {ENC_METRO_ACTIVE,        ENC_RES_S, "ACTIVE    ", "METRO ", "   ", true},
-    {ENC_METRO_PRECOUNT,      ENC_RES_S, "PRECOUNT  ", "METRO ", "   ", true},
-    {ENC_METRO_SAMPLE,        ENC_RES_M, "SAMPLE    ", "METRO ", "   ", true},
-    {ENC_METRO_VOLUME,        ENC_RES_F, "VOLUME    ", "METRO ", "  %", true},
+    {ENC_METRO_ACTIVE,        ENC_RES_S, "MODE      ", "METRONOME ", "   ", true},
+    {ENC_METRO_PRECOUNT,      ENC_RES_S, "PRECOUNT  ", "METRONOME ", "   ", true},
+    {ENC_METRO_SAMPLE,        ENC_RES_M, "SAMPLE    ", "METRONOME ", "   ", true},
+    {ENC_METRO_VOLUME,        ENC_RES_F, "VOLUME    ", "METRONOME ", "  %", true},
 
-    {ENC_IO_SYNCIN,           ENC_RES_S, "SYNC-IN   ", "SYNC  ", "MOD", true},
-    {ENC_IO_SYNCOUT,          ENC_RES_S, "SYNC-OUT  ", "SYNC  ", "MOD", true},
-    {ENC_IO_MIDIIN,           ENC_RES_S, "MIDI-IN   ", "MODE  ", "CHA", true},
-    {ENC_IO_MIDIOUT,          ENC_RES_S, "MIDI-OUT  ", "MODE  ", "CHA", true},
+    {ENC_IO_SYNCIN,           ENC_RES_S, "SYNC-IN   ", "SYNC      ", "   ", true},
+    {ENC_IO_SYNCOUT,          ENC_RES_S, "SYNC-OUT  ", "SYNC      ", "   ", true},
+    {ENC_IO_MIDIIN,           ENC_RES_S, "MIDI-IN   ", "SYNC      ", "   ", true},
+    {ENC_IO_MIDIOUT,          ENC_RES_S, "MIDI-OUT  ", "SYNC      ", "   ", true},
 
-    {ENC_FILTER_0_ACTIVE,     ENC_RES_S, "ACTIVE    ", "FIL-1 ", "   ", true},
-    {ENC_FILTER_0_TYPE,       ENC_RES_M, "TYPE      ", "FIL-1 ", "   ", true},
-    {ENC_FILTER_0_SLOPE,      ENC_RES_M, "SLOPE     ", "FIL-1 ", " DB", true},
-    {ENC_FILTER_0_FREQ,       ENC_RES_F, "FREQUENCY ", "FIL-1 ", " HZ", true},
-    {ENC_FILTER_0_RESON,      ENC_RES_F, "RESONANCE ", "FIL-1 ", "  %", true},
-    {ENC_FILTER_0_DRIVE,      ENC_RES_F, "DRIVE     ", "FIL-1 ", "  %", true},
-    {ENC_FILTER_0_DRY,        ENC_RES_F, "DRY       ", "FIL-1 ", "  %", true},
-    {ENC_FILTER_0_WET,        ENC_RES_F, "WET       ", "FIL-1 ", "  %", true},
+    {ENC_FILTER_0_ACTIVE,     ENC_RES_S, "ACTIVE    ", "FILTER 1  ", "   ", true},
+    {ENC_FILTER_0_TYPE,       ENC_RES_M, "TYPE      ", "FILTER 1  ", "   ", true},
+    {ENC_FILTER_0_SLOPE,      ENC_RES_M, "SLOPE     ", "FILTER 1  ", " DB", true},
+    {ENC_FILTER_0_FREQ,       ENC_RES_F, "FREQUENCY ", "FILTER 1  ", " HZ", true},
+    {ENC_FILTER_0_RESON,      ENC_RES_F, "RESONANCE ", "FILTER 1  ", "  %", true},
+    {ENC_FILTER_0_DRIVE,      ENC_RES_F, "DRIVE     ", "FILTER 1  ", "  %", true},
+    {ENC_FILTER_0_ENV,        ENC_RES_F, "ENV       ", "FILTER 1  ", "  %", true},
+    {ENC_FILTER_0_MIX,        ENC_RES_F, "MIX       ", "FILTER 1  ", "  %", true},
 
-    {ENC_FILTER_1_ACTIVE,     ENC_RES_S, "ACTIVE    ", "FIL-2 ", "   ", true},
-    {ENC_FILTER_1_TYPE,       ENC_RES_M, "TYPE      ", "FIL-2 ", "   ", true},
-    {ENC_FILTER_1_SLOPE,      ENC_RES_M, "SLOPE     ", "FIL-2 ", " DB", true},
-    {ENC_FILTER_1_FREQ,       ENC_RES_F, "FREQENCY  ", "FIL-2 ", " HZ", true},
-    {ENC_FILTER_1_RESON,      ENC_RES_F, "RESONANCE ", "FIL-2 ", "  %", true},
-    {ENC_FILTER_1_DRIVE,      ENC_RES_F, "DRIVE     ", "FIL-2 ", "  %", true},
-    {ENC_FILTER_1_DRY,        ENC_RES_F, "DRY       ", "FIL-2 ", "  %", true},
-    {ENC_FILTER_1_WET,        ENC_RES_F, "WET       ", "FIL-2 ", "  %", true},
+    {ENC_FILTER_1_ACTIVE,     ENC_RES_S, "ACTIVE    ", "FILTER 2  ", "   ", true},
+    {ENC_FILTER_1_TYPE,       ENC_RES_M, "TYPE      ", "FILTER 2  ", "   ", true},
+    {ENC_FILTER_1_SLOPE,      ENC_RES_M, "SLOPE     ", "FILTER 2  ", " DB", true},
+    {ENC_FILTER_1_FREQ,       ENC_RES_F, "FREQUENCY ", "FILTER 2  ", " HZ", true},
+    {ENC_FILTER_1_RESON,      ENC_RES_F, "RESONANCE ", "FILTER 2  ", "  %", true},
+    {ENC_FILTER_1_DRIVE,      ENC_RES_F, "DRIVE     ", "FILTER 2  ", "  %", true},
+    {ENC_FILTER_1_ENV,        ENC_RES_F, "ENV       ", "FILTER 2  ", "  %", true},
+    {ENC_FILTER_1_MIX,        ENC_RES_F, "MIX       ", "FILTER 2  ", "  %", true},
 
-    {ENC_EQ_ACTIVE,           ENC_RES_S, "ACTIVE    ", "PEQ   ", "   ", true},
-    {ENC_EQ_Q,                ENC_RES_M, "Q         ", "PEQ   ", "   ", true},
-    {ENC_EQ_LOWSHELF,         ENC_RES_M, "LO-SHELF  ", "PEQ   ", " DB", true},
-    {ENC_EQ_HIGHSHELF,        ENC_RES_M, "HI-SHEL   ", "PEQ   ", " DB", true},
-    {ENC_EQ_PEAK0,            ENC_RES_M, "PEAK-1    ", "PEQ   ", " DB", true},
-    {ENC_EQ_PEAK1,            ENC_RES_M, "PEAK-2    ", "PEQ   ", " DB", true},
-    {ENC_EQ_PEAK2,            ENC_RES_M, "PEAK-3    ", "PEQ   ", " DB", true},
-    {ENC_EQ_PEAK3,            ENC_RES_M, "PEAK-4    ", "PEQ   ", " DB", true},
+    {ENC_EQ_ACTIVE,           ENC_RES_S, "ACTIVE    ", "PARAM EQ  ", "   ", true},
+    {ENC_EQ_Q,                ENC_RES_M, "Q         ", "PARAM EQ  ", "   ", true},
+    {ENC_EQ_LOWSHELF,         ENC_RES_M, "LO-SHELF  ", "PARAM EQ  ", " DB", true},
+    {ENC_EQ_HIGHSHELF,        ENC_RES_M, "HI-SHELF  ", "PARAM EQ  ", " DB", true},
+    {ENC_EQ_PEAK0,            ENC_RES_M, "PEAK-1    ", "PARAM EQ  ", " DB", true},
+    {ENC_EQ_PEAK1,            ENC_RES_M, "PEAK-2    ", "PARAM EQ  ", " DB", true},
+    {ENC_EQ_PEAK2,            ENC_RES_M, "PEAK-3    ", "PARAM EQ  ", " DB", true},
+    {ENC_EQ_PEAK3,            ENC_RES_M, "PEAK-4    ", "PARAM EQ  ", " DB", true},
 
-    {ENC_EFFECT_0_ACTIVE,     ENC_RES_S, "ACTIVE    ", "EFF-1 ", "   ", true},
-    {ENC_EFFECT_0_TYPE,       ENC_RES_S, "TYPE      ", "EFF-1 ", "   ", true},
-    {ENC_EFFECT_0_PARAM_A,    ENC_RES_F, "PARAM-A   ", "EFF-1 ", "   ", true},
-    {ENC_EFFECT_0_PARAM_B,    ENC_RES_F, "PARAM-B   ", "EFF-1 ", "   ", true},
-    {ENC_EFFECT_0_PARAM_C,    ENC_RES_F, "PARAM-C   ", "EFF-1 ", "   ", true},
-    {ENC_EFFECT_0_PARAM_D,    ENC_RES_F, "PARAM-D   ", "EFF-1 ", "   ", true},
-    {ENC_EFFECT_0_PARAM_E,    ENC_RES_F, "DRY       ", "EFF-1 ", "  %", true},
-    {ENC_EFFECT_0_PARAM_F,    ENC_RES_F, "WET       ", "EFF-1 ", "  %", true},
+    {ENC_EFFECT_0_ACTIVE,     ENC_RES_S, "ACTIVE    ", "EFFECT 1  ", "   ", true},
+    {ENC_EFFECT_0_TYPE,       ENC_RES_S, "TYPE      ", "EFFECT 1  ", "   ", true},
+    {ENC_EFFECT_0_PARAM_A,    ENC_RES_F, "PARAM-A   ", "EFFECT 1  ", "   ", true},
+    {ENC_EFFECT_0_PARAM_B,    ENC_RES_F, "PARAM-B   ", "EFFECT 1  ", "   ", true},
+    {ENC_EFFECT_0_PARAM_C,    ENC_RES_F, "PARAM-C   ", "EFFECT 1  ", "   ", true},
+    {ENC_EFFECT_0_PARAM_D,    ENC_RES_F, "PARAM-D   ", "EFFECT 1  ", "   ", true},
+    {ENC_EFFECT_0_PARAM_E,    ENC_RES_F, "REVERB    ", "EFFECT 1  ", "  %", true},
+    {ENC_EFFECT_0_PARAM_F,    ENC_RES_F, "MIX       ", "EFFECT 1  ", "  %", true},
 
-    {ENC_EFFECT_1_ACTIVE,     ENC_RES_S, "ACTIVE    ", "EFF-2 ", "   ", true},
-    {ENC_EFFECT_1_TYPE,       ENC_RES_S, "TYPE      ", "EFF-2 ", "   ", true},
-    {ENC_EFFECT_1_PARAM_A,    ENC_RES_F, "PARAM-A   ", "EFF-2 ", "   ", true},
-    {ENC_EFFECT_1_PARAM_B,    ENC_RES_F, "PARAM-B   ", "EFF-2 ", "   ", true},
-    {ENC_EFFECT_1_PARAM_C,    ENC_RES_F, "PARAM-C   ", "EFF-2 ", "   ", true},
-    {ENC_EFFECT_1_PARAM_D,    ENC_RES_F, "PARAM-D   ", "EFF-2 ", "   ", true},
-    {ENC_EFFECT_1_PARAM_E,    ENC_RES_F, "DRY       ", "EFF-2 ", "  %", true},
-    {ENC_EFFECT_1_PARAM_F,    ENC_RES_F, "WET       ", "EFF-2 ", "  %", true},
+    {ENC_EFFECT_1_ACTIVE,     ENC_RES_S, "ACTIVE    ", "EFFECT 2  ", "   ", true},
+    {ENC_EFFECT_1_TYPE,       ENC_RES_S, "TYPE      ", "EFFECT 2  ", "   ", true},
+    {ENC_EFFECT_1_PARAM_A,    ENC_RES_F, "PARAM-A   ", "EFFECT 2  ", "   ", true},
+    {ENC_EFFECT_1_PARAM_B,    ENC_RES_F, "PARAM-B   ", "EFFECT 2  ", "   ", true},
+    {ENC_EFFECT_1_PARAM_C,    ENC_RES_F, "PARAM-C   ", "EFFECT 2  ", "   ", true},
+    {ENC_EFFECT_1_PARAM_D,    ENC_RES_F, "PARAM-D   ", "EFFECT 2  ", "   ", true},
+    {ENC_EFFECT_1_PARAM_E,    ENC_RES_F, "REVERB    ", "EFFECT 2  ", "  %", true},
+    {ENC_EFFECT_1_PARAM_F,    ENC_RES_F, "MIX       ", "EFFECT 2  ", "  %", true},
 
-    {ENC_REVERB_ACTIVE,       ENC_RES_S, "ACTIVE    ", "REVERB", "   ", true},
-    {ENC_REVERB_SIZE,         ENC_RES_F, "SIZE      ", "REVERB", "  %", true},
-    {ENC_REVERB_DECAY,        ENC_RES_F, "DECAY     ", "REVERB", "  %", true},
-    {ENC_REVERB_PREDELAY,     ENC_RES_F, "PREDELAY  ", "REVERB", "  %", true},
-    {ENC_REVERB_DAMPING,      ENC_RES_F, "DAMPING   ", "REVERB", " MS", true},
-    {ENC_REVERB_SURROUND,     ENC_RES_M, "SURROUND  ", "REVERB", "  %", true},
-    {ENC_REVERB_DRY,          ENC_RES_F, "DRY       ", "REVERB", "  %", true},
-    {ENC_REVERB_WET,          ENC_RES_F, "WET       ", "REVERB", "  %", true},
+    {ENC_REVERB_ACTIVE,       ENC_RES_S, "ACTIVE    ", "REVERB    ", "   ", true},
+    {ENC_REVERB_SIZE,         ENC_RES_F, "SIZE      ", "REVERB    ", "  %", true},
+    {ENC_REVERB_DECAY,        ENC_RES_F, "DECAY     ", "REVERB    ", "  %", true},
+    {ENC_REVERB_DAMPING,      ENC_RES_F, "DAMPING   ", "REVERB    ", "  %", true},
+    {ENC_REVERB_PREDELAY,     ENC_RES_F, "PREDELAY  ", "REVERB    ", " MS", true},
+    {ENC_REVERB_SURROUND,     ENC_RES_M, "SURROUND  ", "REVERB    ", "  %", true},
+    {ENC_REVERB_LOWCUT,       ENC_RES_F, "LOW CUT   ", "REVERB    ", " HZ", true},
+    {ENC_REVERB_MIX,          ENC_RES_F, "MIX       ", "REVERB    ", "  %", true},
 
-    {ENC_LFO_ACTIVE,          ENC_RES_S, "ACTIVE    ", "LFO   ", "   ", false},
-    {ENC_LFO_TYPE,            ENC_RES_M, "TYPE      ", "LFO   ", "   ", false},
-    {ENC_LFO_RATE,            ENC_RES_M, "RATE      ", "LFO   ", "BAR", false},
-    {ENC_LFO_PHASE,           ENC_RES_M, "PHASE     ", "LFO   ", "DEG", false},
-    {ENC_LFO_INVERT,          ENC_RES_S, "INVERT    ", "LFO   ", "   ", false},
-    {ENC_LFO_DEPTH,           ENC_RES_F, "DEPTH     ", "LFO   ", "  %", false},
+    {ENC_LFO_ACTIVE,          ENC_RES_S, "ACTIVE    ", "LFO       ", "   ", false},
+    {ENC_LFO_TYPE,            ENC_RES_M, "TYPE      ", "LFO       ", "   ", false},
+    {ENC_LFO_RATE,            ENC_RES_M, "RATE      ", "LFO       ", "BAR", false},
+    {ENC_LFO_PHASE,           ENC_RES_M, "PHASE     ", "LFO       ", "DEG", false},
+    {ENC_LFO_INVERT,          ENC_RES_S, "INVERT    ", "LFO       ", "   ", false},
+    {ENC_LFO_DEPTH,           ENC_RES_F, "DEPTH     ", "LFO       ", "  %", false},
 
-    {ENC_INST_0_INST,         ENC_RES_M, "INST      ", "LAYER ", "   ", false},
-    {ENC_INST_0_SAMPLE,       ENC_RES_M, "SAMPLE    ", "LAYER ", "   ", false},
-    {ENC_INST_0_LEVEL,        ENC_RES_F, "LEVEL     ", "LAYER ", "  %", false},
-    {ENC_INST_0_PITCH,        ENC_RES_F, "PITCH     ", "LAYER ", "  %", false},
-    {ENC_INST_0_DIRECT,       ENC_RES_S, "DIRECTION ", "LAYER ", "   ", false},
-    {ENC_INST_0_RESOL,        ENC_RES_F, "RESOLUTION", "LAYER ", "BIT", false},
+    {ENC_INST_0_INST,         ENC_RES_M, "INST      ", "INST-1    ", "   ", false},
+    {ENC_INST_0_SAMPLE,       ENC_RES_M, "SAMPLE    ", "INST-1    ", "   ", false},
+    {ENC_INST_0_LEVEL,        ENC_RES_F, "LEVEL     ", "INST-1    ", "  %", false},
+    {ENC_INST_0_PITCH,        ENC_RES_F, "PITCH     ", "INST-1    ", "   ", false},
+    {ENC_INST_0_START,        ENC_RES_F, "START     ", "INST-1    ", "  %", false},
+    {ENC_INST_0_END,          ENC_RES_F, "END       ", "INST-1    ", "  %", false},
+    {ENC_INST_0_ATTACK,       ENC_RES_F, "ATTACK    ", "INST-1    ", "  %", false},
+    {ENC_INST_0_DECAY,        ENC_RES_F, "DECAY     ", "INST-1    ", "  %", false},
+    {ENC_INST_1_DIRECT,       ENC_RES_S, "DIRECTION ", "INST-2    ", "   ", false},
+    {ENC_INST_1_PROB,         ENC_RES_F, "PROB      ", "INST-2    ", "  %", false},
+    {ENC_INST_1_HUMANIZE,     ENC_RES_F, "HUMANIZE  ", "INST-2    ", "  %", false},
+    {ENC_INST_1_REVERB,       ENC_RES_F, "REVERB    ", "INST-2    ", "  %", false},
+    {ENC_INST_1_FILTER1,      ENC_RES_F, "FILTER 1  ", "INST-2    ", "  %", false},
+    {ENC_INST_1_FILTER2,      ENC_RES_F, "FILTER 2  ", "INST-2    ", "  %", false},
+    {ENC_INST_1_EFFECT1,      ENC_RES_F, "EFFECT 1  ", "INST-2    ", "  %", false},
+    {ENC_INST_1_EFFECT2,      ENC_RES_F, "EFFECT 2  ", "INST-2    ", "  %", false},
+    {ENC_SYNTH_KIND,          ENC_RES_S, "SYNTH     ", "INST-1    ", "   ", false},
+    {ENC_SYNTH_TYPE,          ENC_RES_M, "ENGINE    ", "INST-1    ", "   ", false},
 
-    {ENC_INST_1_INST,         ENC_RES_M, "INST      ", "LAYER ", "   ", false},
-    {ENC_INST_1_SAMPLE,       ENC_RES_M, "SAMPLE    ", "LAYER ", "   ", false},
-    {ENC_INST_1_START,        ENC_RES_F, "START     ", "LAYER ", "  %", false},
-    {ENC_INST_1_END,          ENC_RES_F, "END       ", "LAYER ", "  %", false},
-    {ENC_INST_1_TIMING,       ENC_RES_F, "TIMING    ", "LAYER ", "  %", false},
-    {ENC_INST_1_PROB,         ENC_RES_F, "PROB      ", "LAYER ", "  %", false},
+    {ENC_SONG_FILL,           ENC_RES_M, "FILL TYPE ", "SONG      ", "   ", false},
+    {ENC_SONG_PATTERN,        ENC_RES_M, "FILL STYLE", "SONG      ", "   ", false},
+    {ENC_SONG_TIMING,         ENC_RES_M, "FILL TIME ", "SONG      ", "   ", false},
+    {ENC_SONG_VELOCITY,       ENC_RES_M, "BEAT LEVEL", "SONG      ", "  %", false},
 
-    {ENC_INST_2_INST,         ENC_RES_M, "INST      ", "LAYER ", "   ", false},
-    {ENC_INST_2_SAMPLE,       ENC_RES_M, "SAMPLE    ", "LAYER ", "   ", false},
-    {ENC_INST_2_EQ,           ENC_RES_S, "EQ        ", "LAYER ", " IN", false},
-    {ENC_INST_2_FILTER,       ENC_RES_S, "FILTER    ", "LAYER ", " IN", false},
-    {ENC_INST_2_EFFECT,       ENC_RES_S, "EFFECT    ", "LAYER ", " IN", false},
-    {ENC_INST_2_REVERB,       ENC_RES_S, "REVERB    ", "LAYER ", " IN", false},
-
-    {ENC_SONG_FILL,           ENC_RES_M, "FILL      ", "SONG  ", "   ", false},
-    {ENC_SONG_PATTERN,        ENC_RES_M, "PATTERN   ", "SONG  ", "   ", false},
-    {ENC_SONG_TIMING,         ENC_RES_M, "TIMING    ", "SONG  ", "   ", false},
-    {ENC_SONG_VELOCITY,       ENC_RES_M, "VELOCITY  ", "SONG  ", "   ", false}
+    {ENC_LFO_SHAPE,           ENC_RES_F, "SHAPE     ", "LFO       ", "  %", false},
+    {ENC_LFO_JITTER,          ENC_RES_F, "JITTER    ", "LFO       ", "  %", false},
+    {ENC_SONG_TYPE,           ENC_RES_S, "SONG GRID ", "SONG      ", "   ", false},
+    {ENC_SYNTH_PARAM,         ENC_RES_F, "PARAM     ", "INST-1    ", "   ", false},
+    {ENC_SONG_NOTE,           ENC_RES_M, "NOTE      ", "SONG      ", "   ", false},
+    {ENC_SONG_CHORD,          ENC_RES_S, "CHORD     ", "SONG      ", "   ", false},
+    {ENC_SONG_ARP,            ENC_RES_S, "ARP TYPE  ", "SONG      ", "   ", false},
+    {ENC_SONG_RATE,           ENC_RES_S, "ARP RATE  ", "SONG      ", "   ", false},
+    {ENC_RHYTHM_SWING,        ENC_RES_M, "SWING     ", "RHYTHM    ", "  %", true}, 
+    {ENC_RHYTHM_SWINGGRID,    ENC_RES_S, "SWING GRID", "RHYTHM    ", "   ", true}, 
+    {ENC_RHYTHM_LOOPSTART,    ENC_RES_S, "LOOP START", "RHYTHM    ", "BAR", true}, 
+    {ENC_RHYTHM_LOOPEND,      ENC_RES_S, "LOOP END  ", "RHYTHM    ", "BAR", true}, 
+    {ENC_METRO_ACCENT,        ENC_RES_F, "ACCENT    ", "METRONOME ", "  %", true}, 
+    {ENC_METRO_RATE,          ENC_RES_S, "RATE      ", "METRONOME ", "   ", true}, 
+    {ENC_METRO_PITCH,         ENC_RES_M, "PITCH     ", "METRONOME ", " ST", true}, 
+    {ENC_METRO_REVERB,        ENC_RES_F, "REVERB    ", "METRONOME ", "  %", true}, 
+    {ENC_IO_SYNCINPPQN,       ENC_RES_S, "IN PPQN   ", "SYNC      ", "   ", true}, 
+    {ENC_IO_SYNCOUTPPQN,      ENC_RES_S, "OUT PPQN  ", "SYNC      ", "   ", true}, 
+    {ENC_IO_MIDIINCHANNEL,    ENC_RES_M, "IN CHAN   ", "SYNC      ", "   ", true}, 
+    {ENC_IO_MIDIOUTCHANNEL,   ENC_RES_M, "OUT CHAN  ", "SYNC      ", "   ", true}, 
+    {ENC_SONG_CURVE,          ENC_RES_S, "VELOCITY  ", "SONG      ", "   ", false},
+    {ENC_SONG_RANGE,          ENC_RES_S, "RANGE     ", "SONG      ", "   ", false},
+    {ENC_SONG_BEAT,           ENC_RES_M, "BEAT      ", "SONG      ", "   ", false},
+    {ENC_FNC_NONE,            ENC_RES_F, "----------", "          ", "   ", false},  // index ENC_FNC_NONE stays inside the table
+    {ENC_LFO_0_ACTIVE,        ENC_RES_S, "ACTIVE    ", "LFO 1     ", "   ", true},
+    {ENC_LFO_1_ACTIVE,        ENC_RES_S, "ACTIVE    ", "LFO 2     ", "   ", true},
+    {ENC_LFO_2_ACTIVE,        ENC_RES_S, "ACTIVE    ", "LFO 3     ", "   ", true},
+    {ENC_LFO_3_ACTIVE,        ENC_RES_S, "ACTIVE    ", "LFO 4     ", "   ", true},
+    {ENC_LFO_4_ACTIVE,        ENC_RES_S, "ACTIVE    ", "LFO 5     ", "   ", true},
+    {ENC_LFO_5_ACTIVE,        ENC_RES_S, "ACTIVE    ", "LFO 6     ", "   ", true},
+    {ENC_LFO_6_ACTIVE,        ENC_RES_S, "ACTIVE    ", "LFO 7     ", "   ", true},
+    {ENC_LFO_7_ACTIVE,        ENC_RES_S, "ACTIVE    ", "LFO 8     ", "   ", true},
+    {ENC_LFO_8_ACTIVE,        ENC_RES_S, "ACTIVE    ", "LFO 9     ", "   ", true},
+    {ENC_LFO_9_ACTIVE,        ENC_RES_S, "ACTIVE    ", "LFO 10    ", "   ", true},
+    {ENC_SONG_TUNE,           ENC_RES_M, "TUNE      ", "SONG      ", " ST", false}
 };
+
+// Synth layers: INST and SONG encoder rows replace the sample-layer rows (Controller::encoder_update)
+const EncoderFunc kSynthInst0Function[8]            = {ENC_SYNTH_KIND, ENC_SYNTH_TYPE, ENC_SYNTH_PARAM, ENC_SYNTH_PARAM, ENC_SYNTH_PARAM, ENC_SYNTH_PARAM, ENC_INST_0_ATTACK, ENC_INST_0_DECAY};
+const EncoderFunc kSynthInst1Function[8]            = {ENC_INST_0_PITCH, ENC_INST_0_LEVEL, ENC_INST_1_PROB, ENC_INST_1_REVERB, ENC_INST_1_FILTER1, ENC_INST_1_FILTER2, ENC_INST_1_EFFECT1, ENC_INST_1_EFFECT2};
+// SONG (2026-11-27): top LEVEL · NOTE (ADD GATE), encoders 3 / 4 the beats, bottom S-GRID (ADD SLIDE / ACCENT) · A-TYPE ·
+// A-RATE · A-CHORD (ADD RANGE)
+const EncoderFunc kSynthSongFunction[8]             = {ENC_SONG_VELOCITY, ENC_SONG_NOTE, ENC_SONG_BEAT, ENC_SONG_BEAT, ENC_SONG_TYPE, ENC_SONG_ARP, ENC_SONG_RATE, ENC_SONG_CHORD};
 
 typedef enum {
     ENC_MODE_GLOBAL                                 = 0x00,
@@ -1380,10 +1566,10 @@ const char enc_aHeader[9][8]                        = {"TIME   ", "TIME   ", "TI
 const char enc_bHeader[9][8]                        = {"LEV    ", "FEEDBCK", "FEEDBCK", "END    ", "RATE   ", "RATE   ", "THRESH ", "THRESH ", "SAMPLE "};
 const char enc_cHeader[9][8]                        = {"FEED   ", "RATE   ", "RATE   ", "RATE   ", "ATTACK ", "ATTACK ", "TONE   ", "TONE   ", "THRESH "};
 const char enc_dHeader[9][8]                        = {"DRY    ", "DRY    ", "DRY    ", "DRY    ", "RELEASE", "RELEASE", "DRY    ", "DRY    ", "DRY    "};
-const char enc_eHeader[9][8]                        = {"WET    ", "WET    ", "WET    ", "WET    ", "MIX    ", "MIX    ", "WET    ", "WET    ", "WET    "};
+const char enc_eHeader[9][8]                        = {"REVERB ", "REVERB ", "REVERB ", "REVERB ", "REVERB ", "REVERB ", "REVERB ", "REVERB ", "REVERB "};
 
 const uint8_t kMinEncoderGlobalFunction             = 0;
-const uint8_t kMaxEncoderGlobalFunction             = 68;
+const uint8_t kMaxEncoderGlobalFunction             = 0x82;  // ENC_LFO_9_ACTIVE; inactive rows (layer / LFO / SONG / NONE) are skipped
 
 const uint8_t kMinEncoderLocalFunction              = 0;
 const uint8_t kMaxEncoderLocalFunction              = 96;
@@ -1403,8 +1589,9 @@ const uint8_t kMaxEncoderGlobalMenu                 = 7;
 const uint8_t kInitialEncoderResolution             = 3;
 const uint8_t kInitialEncoderBank                   = 0;
 
+
 struct Encoder {
-    volatile bool readFlag                          = false;
+    ui::EncoderInput input;                                     // AB decoding + acceleration (common/ui/EncoderInput.h)
 
     bool read                                       = false;
     bool busy                                       = false;
@@ -1415,24 +1602,6 @@ struct Encoder {
 
     EncoderAction actionPrevious                    = ENC_NONE;
     EncoderAction actionCurrent                     = ENC_NONE;
-
-    uint32_t millisPrevious;
-    uint32_t millisCurrent;
-    uint32_t millisDiff;
-
-    uint8_t abPrevious                              = 0;
-    // uint8_t abCurrent                               = 0;
-
-    volatile uint8_t capturedAB;
-
-    uint8_t incCounter                              = 0;
-    uint8_t decCounter                              = 0;
-
-    GPIO_TypeDef* aPort;
-    uint16_t aPin;
-
-    GPIO_TypeDef* bPort;
-    uint16_t bPin;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1493,6 +1662,12 @@ typedef enum {
     TEST_MENU                                       = 0x13
 } Menu;
 
+// Center panel per menu, indexed by Menu (GLOBAL, FILE, DRUMKIT, SONG keep the grid)
+const PanelType kMenuPanel[]                        = {
+    PANEL_NONE,   PANEL_NONE,   PANEL_NONE,   PANEL_NONE,   PANEL_MIXER,  PANEL_RHYTHM, PANEL_METRO,
+    PANEL_SYNC,   PANEL_FILTER, PANEL_FILTER, PANEL_EQ,     PANEL_EFFECT, PANEL_EFFECT, PANEL_REVERB,
+    PANEL_LFO,    PANEL_INST,   PANEL_INST,   PANEL_INST,   PANEL_NONE,   PANEL_NONE};
+
 typedef enum {
     TRIG_MEASURE                                    = 0x00,
     TRIG_BAR                                        = 0x01,
@@ -1525,6 +1700,8 @@ typedef enum {
     ALERT_CLEARSUCCESS                              = 0x16,
     ALERT_CLEARERROR                                = 0x17,
     ALERT_SHUTDOWN                                  = 0x18,
+    ALERT_STEPSNAP                                  = 0x19,     // GRID STEP: move the off-grid beats to steps?
+    ALERT_LAYERSOURCE                               = 0x1A,     // INST-1 ADD + encoder 1: switch the layer to SAMPLE / SYNTH?
     ALERT_OFF                                       = 0x20
 } AlertType;
 
@@ -1735,7 +1912,27 @@ const uint8_t kDrumkitLibrarySize                   = 100;
 const uint8_t kMinDrumkit                           = 0;
 const uint8_t kMaxDrumkit                           = 99;
 
-const uint16_t kSongByteSize                        = 1286;
+/* FILE / DRUMKIT slot map (2026-11-30, user decision) -----------------------*/
+// Tabs 5-8 of FILE and DRUMKIT are one zone without their dividers: 100 slots, 2 rows of 50 in groups of 10. A cell is
+// GREEN for a saved slot and MAGENTA for a missing / unreadable one (as the LOAD box), GRAY_25 filled for an empty one;
+// the selected slot has a WHITE frame 2 px around its cell.
+const uint16_t kSlotMapAreaX                        = 131;  // between the dividers at x 130 and 830
+const uint16_t kSlotMapAreaY                        = 451;
+const uint16_t kSlotMapAreaWidth                    = 699;
+const uint16_t kSlotMapAreaHeight                   = 60;
+const uint16_t kSlotMapX                            = 157;  // 26 px from both dividers
+const uint16_t kSlotMapY                            = 469;  // the two rows centred in the zone
+const uint16_t kSlotMapCellSize                     = 10;
+const uint16_t kSlotMapCellPitch                    = 12;
+const uint16_t kSlotMapGroupPitch                   = 132;  // 10 cells + 14 px between groups
+const uint16_t kSlotMapRowPitch                     = 14;
+const uint8_t kSlotMapRowSize                       = 50;
+const uint8_t kSlotMapGroupSize                     = 10;
+const uint8_t kSlotMapSize                          = 100;
+static_assert((kFileLibrarySize == kSlotMapSize) && (kDrumkitLibrarySize == kSlotMapSize), "slot map: 100 slots");
+static_assert(kSlotMapX + 4 * kSlotMapGroupPitch + 9 * kSlotMapCellPitch + kSlotMapCellSize + 27 == kSlotMapAreaX + kSlotMapAreaWidth, "slot map: 26 px left, 27 px right (699 - 646 is odd)");
+
+const uint16_t kSongByteSize                        = 2566;  // format 2: 1 + 5 banks x (1 + 128 beats x 4 bytes); format 1: 1286 (64 beats)
 
 // 000.000 *              0001 byte
 // 000.001 main           0174 bytes
@@ -1744,17 +1941,11 @@ const uint16_t kSongByteSize                        = 1286;
 // 000.500 inst&sample    1000 bytes
 // total size             1500 bytes (aligned to kDrumkitByteSize)
 
-const char kDataDrumkit[kDrumkitByteSize + 1]       = "-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 ";
+const char kDataDrumkit[kDrumkitByteSize + 1]       = "-                                                                                                                                                                              V\x02                                                                                                                                                                                                                                                                                                                                   o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 o                                                 ";  // empty slot, format 2: [175] V, [176] 2
 
-// 000.000 l              0001 byte
-// 000.001 bank 0         0257 bytes
-// 000.258 bank 1         0257 bytes
-// 000.515 bank 2         0257 bytes
-// 000.772 bank 3         0257 bytes
-// 001.029 bank 4         0257 bytes
-// total size             1286 bytes (aligned to kSongByteSize)
-
-const char kDataSong[kSongByteSize + 1]             = "lb                                                                                                                                                                                                                                                                b                                                                                                                                                                                                                                                                b                                                                                                                                                                                                                                                                b                                                                                                                                                                                                                                                                b                                                                                                                                                                                                                                                                ";
+// Song block of a layer (format 2): 'l', then 5 banks of 'b' + 128 beats x 4 bytes [data hi, data lo, start hi,
+// start lo] = 1 + 5 x 513 = 2566 bytes. Format 1 holds 64 beats per bank (1286 bytes): fileBeatsPerBank().
+// An empty song is written by file_writeEmptySongs() (spaces: no beat active).
 
 ////////////////////////////////////////////////////////////////////////////////
 /* Preset Constants ----------------------------------------------------------*/
@@ -1763,7 +1954,7 @@ const char kDataSong[kSongByteSize + 1]             = "lb                       
 const char kSystemPresetRef[]                       = "RW_DRUMBOYPRO_PRESET_SYS ";
 const char kSystemPresetFilename[]                  = "System/Preset/System.rwp";
 
-const uint8_t kSystemPresetDataSize                 = 21;
+const uint8_t kSystemPresetDataSize                 = 32;   // [21] 'V', [22] version, [23..26] metronome ACCENT / RATE / PITCH / REVERB (older files: 21 bytes)
 
 const char kEncoderPresetRef[]                      = "RW_DRUMBOYPRO_PRESET_ENC ";
 const char kEncoderPresetFilename[]                 = "System/Preset/Encoder.rwp";
@@ -2047,7 +2238,7 @@ const uint8_t kMinTempo                             = 40;
 const uint8_t kMaxTempo                             = 200;
 
 const uint8_t kMinMeasure                           = 1;
-const uint8_t kMaxMeasure                           = 12;
+const uint8_t kMaxMeasure                           = 12;   // 12 again (2026-11-25): the pads no longer set steps; MEASURE x BAR <= 80
 
 const uint8_t kMinBar                               = 1;
 const uint8_t kMaxBar                               = 12;
@@ -2056,6 +2247,14 @@ const uint8_t kMaxSongMeasureTotal                  = 80;
 
 const uint8_t kMinQuantize                          = 0;
 const uint8_t kMaxQuantize                          = 6;
+
+const uint8_t kMinSwing                             = 50;   // %: 50 = straight, 66 ~ triplet
+const uint8_t kMaxSwing                             = 75;
+const uint8_t kInitialSwing                         = 50;
+const uint8_t kMaxSwingGrid                         = 3;    // 1:4 / 1:8 / 1:16 / 1:32
+const uint8_t kInitialSwingGrid                     = 2;
+const uint16_t kSwingGridInterval[]                 = {800, 400, 200, 100};   // ticks (kMeasureInterval = 1 beat); 1:4 swings every second beat
+const char kSwingGridName[4][11]                    = {"       1:4", "       1:8", "      1:16", "      1:32"};
 
 const uint8_t kInitialTempo                         = 120;
 const uint8_t kInitialMeasure                       = 4;
@@ -2067,6 +2266,8 @@ const uint16_t kMeasureHalfInterval                 = kMeasureInterval / 2;
 const uint16_t kMinSongInterval                     = 800;
 const uint16_t kMaxSongInterval                     = 64000;
 const float kQuantizeInterval[]                     = {50, 100, 200, 400, 800, 1600, 3200};
+const uint16_t kSongShiftUnit                        = 50;   // SONG SHIFT unit in ticks (= the finest quantize step)
+const uint8_t kQuantizeStepIndex                    = 4;    // kQuantizeInterval == kMeasureInterval
 
 const uint16_t kSecondsinOneMinute                  = 60;
 const uint32_t kMicroSecondsinOneSecond             = 1000000;
@@ -2090,7 +2291,10 @@ const struct QuantizeData kQuantizeDataLibrary[] = {
 /*----------------------------------------------------------------------------*/
 
 struct Rhythm {
-    uint8_t tempo                                   = kInitialTempo;
+    uint8_t tempo                                   = kInitialTempo;    // rounded, user-facing BPM (display, encoder, presets)
+    float tempoFine                                 = (float)kInitialTempo;  // sample-accurate BPM used for playback timing;
+                                                                          // equals (float)tempo while free-running, holds the
+                                                                          // true measured value while slaved to MIDI/sync clock
     uint8_t measure                                 = kInitialMeasure;
     uint8_t bar                                     = kInitialBar;
     uint8_t quantize                                = kInitialQuantize;
@@ -2099,6 +2303,13 @@ struct Rhythm {
     bool measureLock                                = true;
     bool barLock                                    = true;
     bool quantizeLock                               = true;
+
+    // UI_REDESIGN.md "RHYTHM": TEMPO tenths (ADD), SWING, SWING GRID, LOOP START / END (bars, 1-based)
+    uint8_t tempoTenth                              = 0;
+    uint8_t swing                                   = kInitialSwing;
+    uint8_t swingGrid                               = kInitialSwingGrid;
+    uint8_t loopStart                               = 1;
+    uint8_t loopEnd                                 = kInitialBar;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2111,8 +2322,37 @@ const uint8_t kMaxMetroSample                       = 4;
 const uint8_t kMinMetroVolume                       = 0;
 const uint8_t kMaxMetroVolume                       = 100;
 
-const bool kInitialMetroActive                      = true;
-const bool kInitialMetroPrecount                    = true;
+// MODE (`active`): 0 OFF, 1 RECORD (clicks while recording, as before), 2 ALWAYS
+// PRECOUNT (`precount`): 0 OFF, 1 / 2 / 3 = 1 / 2 / 4 bars. Old presets (0 / 1) keep their meaning.
+const uint8_t kMaxMetroMode                         = 2;
+const uint8_t kMaxMetroPrecount                     = 3;
+const uint8_t kMetroPrecountBars[]                  = {0, 1, 2, 4};
+const char kMetroModeName[3][11]                    = {"       OFF", "    RECORD", "    ALWAYS"};
+const char kMetroPrecountName[4][11]                = {"       OFF", "     1 BAR", "     2 BAR", "     4 BAR"};
+const uint8_t kMaxMetroAccent                       = 100;
+const uint8_t kInitialMetroAccent                   = 0;
+const uint8_t kMaxMetroRate                         = 4;    // 1:1 / 1:2 / 1:4 / 1:8 / 1:16
+const uint8_t kInitialMetroRate                     = 2;    // 1:4 (a click on every beat)
+const uint8_t kMetroRateDiv[]                       = {1, 1, 1, 2, 4};  // clicks per beat
+const uint8_t kMetroRateEvery[]                     = {0, 2, 1, 1, 1};  // 1 = every beat, 2 = the main pulses (metroMainPulse), 0 = the bar click only
+
+// RATE 1:2: the main pulses of the bar. MEASURE divisible by 3 (3 / 6 / 9 / 12) in threes (6: 1, 4), even
+// MEASURE in twos (4: 1, 3), odd MEASURE in twos with a last group of three (5: 1, 3; 7: 1, 3, 5), so no group of
+// one sits before the next bar. beat_ = 0-based beat in the bar. The panel (common/panel/MetroGraph.cpp) uses the same rule.
+inline bool metroMainPulse(uint16_t beat_, uint8_t measure_) {
+    if (beat_ == 0) return true;
+    if ((measure_ % 3) == 0) return (beat_ % 3) == 0;
+    if ((measure_ % 2) == 0) return (beat_ % 2) == 0;
+    return ((beat_ % 2) == 0) && (beat_ != (uint16_t)(measure_ - 1));
+}
+const char kMetroRateName[5][11]                    = {"       1:1", "       1:2", "       1:4", "       1:8", "      1:16"};
+const uint8_t kMetroRateListVersion                 = 1;    // system preset [28]: 1 = RATE with 1:1 / 1:2 (older presets: index + 2)
+const uint8_t kMetroPitchZero                       = 12;   // PITCH -12 .. +12 semitones stored 0 .. 24
+const uint8_t kMaxMetroPitch                        = 24;
+const uint8_t kInitialMetroReverb                   = 50;   // click reverb send (layers: 100)
+
+const uint8_t kInitialMetroActive                   = 1;
+const uint8_t kInitialMetroPrecount                 = 1;
 const uint8_t kInitialMetroSample                   = 0;
 const uint8_t kInitialMetroVolume                   = 75;
 
@@ -2145,8 +2385,12 @@ struct MetronomeVolumeTransition {
 };
 
 struct Metronome {
-    bool active                                     = kInitialMetroActive;
-    bool precount                                   = kInitialMetroPrecount;
+    uint8_t active                                  = kInitialMetroActive;     // MODE (see kMetroModeName)
+    uint8_t precount                                = kInitialMetroPrecount;   // PRECOUNT (see kMetroPrecountBars)
+    uint8_t accent                                  = kInitialMetroAccent;     // %: other clicks quieter than the bar click
+    uint8_t rate                                    = kInitialMetroRate;       // RATE index: kMetroRateDiv / kMetroRateEvery
+    uint8_t pitch                                   = kMetroPitchZero;         // -12 .. +12 semitones, the click is resampled (ControllerAudio.cpp)
+    uint8_t reverb                                  = kInitialMetroReverb;     // send %, the metronome goes dry + REVERB %
     uint8_t sample                                  = kInitialMetroSample;
     uint8_t volume                                  = kInitialMetroVolume;
 
@@ -2176,6 +2420,7 @@ const uint8_t kMaxIoMidiOut                         = 3;
 
 const uint8_t kMinIoMidiChannel                     = 0;
 const uint8_t kMaxIoMidiChannel                     = 15;
+const uint8_t kMidiChannelOmni                      = 16;   // MIDI IN: any channel (system preset byte 27)
 
 const uint8_t kMinIoSyncIn                          = 0;
 const uint8_t kMaxIoSyncIn                          = 2;
@@ -2231,8 +2476,8 @@ struct IoSyncInData {
 
 const struct IoSyncInData kIoSyncInDataLibrary[] = {
     {"       OFF", false, false, false},
-    {"    MODE-A", true, true,  true},
-    {"    MODE-B", true, true,  true}};
+    {"     CLOCK", true, true,  true},      // pulses: tempo, armed start
+    {"      GATE", true, true,  true}};     // pulses + gate: play / stop
 
 struct IoSyncOutData {
     char nameLongR[11];
@@ -2243,9 +2488,9 @@ struct IoSyncOutData {
 
 const struct IoSyncOutData kIoSyncOutDataLibrary[] = {
     {"       OFF", false, false, false},
-    {"    MODE-A", false, false, true},
-    {"    MODE-B", false, true,  true},
-    {"    MODE-C", false, false, true}};
+    {"      FREE", false, false, true},     // clock always running
+    {"      GATE", false, true,  true},     // clock always + gate high while playing
+    {"      PLAY", false, false, true}};    // clock only while playing
 
 typedef enum {
     SYNC_TEMPO                                      = 0x00,
@@ -2285,6 +2530,11 @@ struct Midi {
     uint8_t rxChannel                               = 0;
     uint8_t txChannel                               = 0;
 
+    uint8_t rxStatus                                = 0;    // running status: last channel status byte (0 = none)
+    uint8_t rxDataCount                             = 0;    // data bytes received for the current message
+    uint8_t rxDataKey                               = 0;    // first data byte (note number)
+    volatile uint16_t rxNoteOnPending               = 0;    // one bit per layer (key % 12), set in the UART interrupt
+
     uint8_t rxNoteOnReadStage                       = 0;
     uint8_t rxNoteOnWriteFlag                       = 0;
     uint8_t rxNoteOnKey                             = 0;
@@ -2312,9 +2562,10 @@ struct Midi {
     uint8_t rxSysExCmd                              = 0;
 
     uint8_t rxClockCount                            = 0;                // 0 = idle; 1–24 = counting within one beat
-    volatile uint8_t rxClockTickPhase               = 0;                // 0 = beat boundary, 1-23 = in-between MIDI clocks
+    volatile uint16_t rxClockTickPhase              = 0;                // clocks since the bar start (0 .. 24 x measure - 1, up to 287); 0 after Start / Continue
     volatile uint32_t rxClockBeatStart              = 0;                // HAL_GetTick() at the start of beat measurement
-    volatile uint16_t rxClockBpm                    = 0;                // BPM computed from last full 24-clock beat
+    volatile uint16_t rxClockBpm                    = 0;                // BPM computed from last full 24-clock beat (rounded)
+    volatile float rxClockBpmFine                   = 0.0f;             // same measurement, unrounded, for playback timing
     volatile bool rxClockFlag                       = false;            // New BPM value ready for the main loop
     volatile bool rxTransportRunning                = false;
     volatile bool rxStartFlag                       = false;
@@ -2326,6 +2577,8 @@ struct Midi {
     volatile uint8_t txRingHead                     = 0;
     volatile uint8_t txRingTail                     = 0;
     volatile bool txBusy                            = false;
+    volatile uint8_t txClockPending                 = 0;                // MIDI clocks (0xF8) waiting: sent before the queued messages
+    volatile uint8_t txTransportQueued              = 0;                // Start / Continue / Stop / SPP in the ring: the clocks wait behind them
 };
 
 struct Sync {
@@ -2342,7 +2595,8 @@ struct Sync {
 
     volatile uint32_t rxPulseLastTick               = 0;            // HAL_GetTick() of last STD pulse (0 = no pulse yet)
     volatile uint32_t rxPulseInterval               = 0;            // ms between last two pulses
-    volatile uint16_t rxPulseBpm                    = 0;            // BPM derived from last pulse interval
+    volatile uint16_t rxPulseBpm                    = 0;            // BPM derived from last pulse interval (rounded)
+    volatile float rxPulseBpmFine                   = 0.0f;         // same measurement, unrounded, for playback timing
     volatile bool rxPulseFlag                       = false;        // New BPM value ready for the main loop
     volatile bool rxPlayFlag                        = false;        // TRS/MONO: start request in main loop context
     volatile bool rxRecordFlag                      = false;
@@ -2441,10 +2695,10 @@ const uint8_t kMinFilterType                        = 1;
 const uint8_t kMaxFilterType                        = 4;
 
 const uint8_t kMinFilterSlope                       = 0;
-const uint8_t kMaxFilterSlope                       = 1;
+const uint8_t kMaxFilterSlope                       = 2;                        // 06 / 12 / 24 dB
 
 const uint8_t kMinFilterFrequency                   = 0;
-const uint8_t kMaxFilterFrequency                   = 199;
+const uint8_t kMaxFilterFrequency                   = 210;
 
 const uint8_t kMinFilterResonance                   = 0;
 const uint8_t kMaxFilterResonance                   = 100;
@@ -2452,20 +2706,20 @@ const uint8_t kMaxFilterResonance                   = 100;
 const uint8_t kMinFilterDrive                       = 0;
 const uint8_t kMaxFilterDrive                       = 100;
 
-const uint8_t kMinFilterDry                         = 0;
-const uint8_t kMaxFilterDry                         = 100;
+const int8_t kMinFilterEnv                          = -100;                     // envelope follower depth, %
+const int8_t kMaxFilterEnv                          = 100;                      // (+-100 % = +-3 octaves)
 
-const uint8_t kMinFilterWet                         = 0;
-const uint8_t kMaxFilterWet                         = 100;
+const uint8_t kMinFilterMix                         = 0;                        // (1 - MIX) dry + MIX filtered
+const uint8_t kMaxFilterMix                         = 100;
 
 const bool kInitialFilterActive                     = false;
 const uint8_t kInitialFilterType[2]                 = {1, 2};
 const uint8_t kInitialFilterSlope                   = 1;
-const uint8_t kInitialFilterFrequency               = 99;
+const uint8_t kInitialFilterFrequency               = 120;
 const uint8_t kInitialFilterResonance               = 0;
 const uint8_t kInitialFilterDrive                   = 0;
-const uint8_t kInitialFilterDry                     = 0;
-const uint8_t kInitialFilterWet                     = 100;
+const int8_t kInitialFilterEnv                      = 0;
+const uint8_t kInitialFilterMix                     = 100;
 
 const uint8_t kFilterLibrarySize                    = 2;
 
@@ -2496,114 +2750,226 @@ struct FilterSlopeData {
 
 const struct FilterSlopeData kFilterSlopeDataLibrary[] = {
     {"        06"}, 
-    {"        12"}};
+    {"        12"}, 
+    {"        24"}};
 
 struct FilterFrequencyData {
     char nameLongR[11];
-    uint16_t data;
+    float data;
 };
 
 const FilterFrequencyData kFilterFrequencyDataLibrary[] = {
-    {"        10", 10}, {"        20", 20}, 
-    {"        30", 30}, {"        40", 40}, 
-    {"        50", 50}, {"        60", 60}, 
-    {"        70", 70}, {"        80", 80}, 
-    {"        90", 90}, {"       100", 100}, 
-    {"       110", 110}, {"       120", 120}, 
-    {"       130", 130}, {"       140", 140}, 
-    {"       150", 150}, {"       160", 160}, 
-    {"       170", 170}, {"       180", 180}, 
-    {"       190", 190}, {"       200", 200}, 
-    {"       210", 210}, {"       220", 220}, 
-    {"       230", 230}, {"       240", 240}, 
-    {"       250", 250}, {"       260", 260}, 
-    {"       270", 270}, {"       280", 280}, 
-    {"       290", 290}, {"       300", 300}, 
-    {"       310", 310}, {"       320", 320}, 
-    {"       330", 330}, {"       340", 340}, 
-    {"       350", 350}, {"       360", 360}, 
-    {"       370", 370}, {"       380", 380}, 
-    {"       390", 390}, {"       400", 400}, 
-    {"       410", 410}, {"       420", 420}, 
-    {"       430", 430}, {"       440", 440}, 
-    {"       450", 450}, {"       460", 460}, 
-    {"       470", 470}, {"       480", 480}, 
-    {"       490", 490}, {"       500", 500}, 
-    {"       510", 510}, {"       520", 520}, 
-    {"       530", 530}, {"       540", 540}, 
-    {"       550", 550}, {"       560", 560}, 
-    {"       570", 570}, {"       580", 580}, 
-    {"       590", 590}, {"       600", 600}, 
-    {"       610", 610}, {"       620", 620}, 
-    {"       630", 630}, {"       640", 640}, 
-    {"       650", 650}, {"       660", 660}, 
-    {"       670", 670}, {"       680", 680}, 
-    {"       690", 690}, {"       700", 700}, 
-    {"       710", 710}, {"       720", 720}, 
-    {"       730", 730}, {"       740", 740}, 
-    {"       750", 750}, {"       760", 760}, 
-    {"       770", 770}, {"       780", 780}, 
-    {"       790", 790}, {"       800", 800}, 
-    {"       810", 810}, {"       820", 820}, 
-    {"       830", 830}, {"       840", 840}, 
-    {"       850", 850}, {"       860", 860}, 
-    {"       870", 870}, {"       880", 880}, 
-    {"       890", 890}, {"       900", 900}, 
-    {"       910", 910}, {"       920", 920}, 
-    {"       930", 930}, {"       940", 940}, 
-    {"       950", 950}, {"       960", 960}, 
-    {"       970", 970}, {"       980", 980}, 
-    {"       990", 990}, {"       1.0", 1000}, 
-    {"       1.1", 1100}, {"       1.2", 1200}, 
-    {"       1.3", 1300}, {"       1.4", 1400}, 
-    {"       1.5", 1500}, {"       1.6", 1600}, 
-    {"       1.7", 1700}, {"       1.8", 1800}, 
-    {"       1.9", 1900}, {"       2.0", 2000}, 
-    {"       2.1", 2100}, {"       2.2", 2200}, 
-    {"       2.3", 2300}, {"       2.4", 2400}, 
-    {"       2.5", 2500}, {"       2.6", 2600}, 
-    {"       2.7", 2700}, {"       2.8", 2800}, 
-    {"       2.9", 2900}, {"       3.0", 3000}, 
-    {"       3.1", 3100}, {"       3.2", 3200}, 
-    {"       3.3", 3300}, {"       3.4", 3400}, 
-    {"       3.5", 3500}, {"       3.6", 3600}, 
-    {"       3.7", 3700}, {"       3.8", 3800}, 
-    {"       3.9", 3900}, {"       4.0", 4000}, 
-    {"       4.1", 4100}, {"       4.2", 4200}, 
-    {"       4.3", 4300}, {"       4.4", 4400}, 
-    {"       4.5", 4500}, {"       4.6", 4600}, 
-    {"       4.7", 4700}, {"       4.8", 4800}, 
-    {"       4.9", 4900}, {"       5.0", 5000}, 
-    {"       5.1", 5100}, {"       5.2", 5200}, 
-    {"       5.3", 5300}, {"       5.4", 5400}, 
-    {"       5.5", 5500}, {"       5.6", 5600}, 
-    {"       5.7", 5700}, {"       5.8", 5800}, 
-    {"       5.9", 5900}, {"       6.0", 6000}, 
-    {"       6.1", 6100}, {"       6.2", 6200}, 
-    {"       6.3", 6300}, {"       6.4", 6400}, 
-    {"       6.5", 6500}, {"       6.6", 6600}, 
-    {"       6.7", 6700}, {"       6.8", 6800}, 
-    {"       6.9", 6900}, {"       7.0", 7000}, 
-    {"       7.1", 7100}, {"       7.2", 7200}, 
-    {"       7.3", 7300}, {"       7.4", 7400}, 
-    {"       7.5", 7500}, {"       7.6", 7600}, 
-    {"       7.7", 7700}, {"       7.8", 7800}, 
-    {"       7.9", 7900}, {"       8.0", 8000}, 
-    {"       8.1", 8100}, {"       8.2", 8200}, 
-    {"       8.3", 8300}, {"       8.4", 8400}, 
-    {"       8.5", 8500}, {"       8.6", 8600}, 
-    {"       8.7", 8700}, {"       8.8", 8800}, 
-    {"       8.9", 8900}, {"       9.0", 9000}, 
-    {"       9.1", 9100}, {"       9.2", 9200}, 
-    {"       9.3", 9300}, {"       9.4", 9400}, 
-    {"       9.5", 9500}, {"       9.6", 9600}, 
-    {"       9.7", 9700}, {"       9.8", 9800}, 
-    {"       9.9", 9900}, {"      10.0", 10000},
-    {"      11.0", 11000}, {"      12.0", 12000}, 
-    {"      13.0", 13000}, {"      14.0", 14000}, 
-    {"      15.0", 15000}, {"      16.0", 16000}, 
-    {"      17.0", 17000}, {"      18.0", 18000}, 
-    {"      19.0", 19000}, {"      20.0", 20000}};
+    {"        20", 20.0f},
+    {"        21", 21.0f},
+    {"        22", 22.0f},
+    {"        23", 23.0f},
+    {"        24", 24.0f},
+    {"        25", 25.0f},
+    {"        26", 26.0f},
+    {"        27", 27.0f},
+    {"        28", 28.0f},
+    {"        29", 29.0f},
+    {"        30", 30.0f},
+    {"        31", 31.0f},
+    {"        32", 32.0f},
+    {"        33", 33.0f},
+    {"        34", 34.0f},
+    {"        35", 35.0f},
+    {"        36", 36.0f},
+    {"        37", 37.0f},
+    {"        38", 38.0f},
+    {"        39", 39.0f},
+    {"        40", 40.0f},
+    {"        42", 42.0f},
+    {"        44", 44.0f},
+    {"        46", 46.0f},
+    {"        48", 48.0f},
+    {"        50", 50.0f},
+    {"        52", 52.0f},
+    {"        54", 54.0f},
+    {"        56", 56.0f},
+    {"        58", 58.0f},
+    {"        60", 60.0f},
+    {"        62", 62.0f},
+    {"        64", 64.0f},
+    {"        66", 66.0f},
+    {"        68", 68.0f},
+    {"        70", 70.0f},
+    {"        72", 72.0f},
+    {"        74", 74.0f},
+    {"        76", 76.0f},
+    {"        78", 78.0f},
+    {"        80", 80.0f},
+    {"        82", 82.0f},
+    {"        84", 84.0f},
+    {"        86", 86.0f},
+    {"        88", 88.0f},
+    {"        90", 90.0f},
+    {"        92", 92.0f},
+    {"        94", 94.0f},
+    {"        96", 96.0f},
+    {"        98", 98.0f},
+    {"       100", 100.0f},
+    {"       105", 105.0f},
+    {"       110", 110.0f},
+    {"       115", 115.0f},
+    {"       120", 120.0f},
+    {"       125", 125.0f},
+    {"       130", 130.0f},
+    {"       135", 135.0f},
+    {"       140", 140.0f},
+    {"       145", 145.0f},
+    {"       150", 150.0f},
+    {"       155", 155.0f},
+    {"       160", 160.0f},
+    {"       165", 165.0f},
+    {"       170", 170.0f},
+    {"       175", 175.0f},
+    {"       180", 180.0f},
+    {"       185", 185.0f},
+    {"       190", 190.0f},
+    {"       195", 195.0f},
+    {"       200", 200.0f},
+    {"       210", 210.0f},
+    {"       220", 220.0f},
+    {"       230", 230.0f},
+    {"       240", 240.0f},
+    {"       250", 250.0f},
+    {"       260", 260.0f},
+    {"       270", 270.0f},
+    {"       280", 280.0f},
+    {"       290", 290.0f},
+    {"       300", 300.0f},
+    {"       310", 310.0f},
+    {"       320", 320.0f},
+    {"       330", 330.0f},
+    {"       340", 340.0f},
+    {"       350", 350.0f},
+    {"       360", 360.0f},
+    {"       370", 370.0f},
+    {"       380", 380.0f},
+    {"       390", 390.0f},
+    {"       400", 400.0f},
+    {"       420", 420.0f},
+    {"       440", 440.0f},
+    {"       460", 460.0f},
+    {"       480", 480.0f},
+    {"       500", 500.0f},
+    {"       520", 520.0f},
+    {"       540", 540.0f},
+    {"       560", 560.0f},
+    {"       580", 580.0f},
+    {"       600", 600.0f},
+    {"       620", 620.0f},
+    {"       640", 640.0f},
+    {"       660", 660.0f},
+    {"       680", 680.0f},
+    {"       700", 700.0f},
+    {"       720", 720.0f},
+    {"       740", 740.0f},
+    {"       760", 760.0f},
+    {"       780", 780.0f},
+    {"       800", 800.0f},
+    {"       820", 820.0f},
+    {"       840", 840.0f},
+    {"       860", 860.0f},
+    {"       880", 880.0f},
+    {"       900", 900.0f},
+    {"       920", 920.0f},
+    {"       940", 940.0f},
+    {"       960", 960.0f},
+    {"       980", 980.0f},
+    {"      1.00", 1000.0f},
+    {"      1.05", 1050.0f},
+    {"      1.10", 1100.0f},
+    {"      1.15", 1150.0f},
+    {"      1.20", 1200.0f},
+    {"      1.25", 1250.0f},
+    {"      1.30", 1300.0f},
+    {"      1.35", 1350.0f},
+    {"      1.40", 1400.0f},
+    {"      1.45", 1450.0f},
+    {"      1.50", 1500.0f},
+    {"      1.55", 1550.0f},
+    {"      1.60", 1600.0f},
+    {"      1.65", 1650.0f},
+    {"      1.70", 1700.0f},
+    {"      1.75", 1750.0f},
+    {"      1.80", 1800.0f},
+    {"      1.85", 1850.0f},
+    {"      1.90", 1900.0f},
+    {"      1.95", 1950.0f},
+    {"       2.0", 2000.0f},
+    {"       2.1", 2100.0f},
+    {"       2.2", 2200.0f},
+    {"       2.3", 2300.0f},
+    {"       2.4", 2400.0f},
+    {"       2.5", 2500.0f},
+    {"       2.6", 2600.0f},
+    {"       2.7", 2700.0f},
+    {"       2.8", 2800.0f},
+    {"       2.9", 2900.0f},
+    {"       3.0", 3000.0f},
+    {"       3.1", 3100.0f},
+    {"       3.2", 3200.0f},
+    {"       3.3", 3300.0f},
+    {"       3.4", 3400.0f},
+    {"       3.5", 3500.0f},
+    {"       3.6", 3600.0f},
+    {"       3.7", 3700.0f},
+    {"       3.8", 3800.0f},
+    {"       3.9", 3900.0f},
+    {"       4.0", 4000.0f},
+    {"       4.2", 4200.0f},
+    {"       4.4", 4400.0f},
+    {"       4.6", 4600.0f},
+    {"       4.8", 4800.0f},
+    {"       5.0", 5000.0f},
+    {"       5.2", 5200.0f},
+    {"       5.4", 5400.0f},
+    {"       5.6", 5600.0f},
+    {"       5.8", 5800.0f},
+    {"       6.0", 6000.0f},
+    {"       6.2", 6200.0f},
+    {"       6.4", 6400.0f},
+    {"       6.6", 6600.0f},
+    {"       6.8", 6800.0f},
+    {"       7.0", 7000.0f},
+    {"       7.2", 7200.0f},
+    {"       7.4", 7400.0f},
+    {"       7.6", 7600.0f},
+    {"       7.8", 7800.0f},
+    {"       8.0", 8000.0f},
+    {"       8.2", 8200.0f},
+    {"       8.4", 8400.0f},
+    {"       8.6", 8600.0f},
+    {"       8.8", 8800.0f},
+    {"       9.0", 9000.0f},
+    {"       9.2", 9200.0f},
+    {"       9.4", 9400.0f},
+    {"       9.6", 9600.0f},
+    {"       9.8", 9800.0f},
+    {"      10.0", 10000.0f},
+    {"      10.5", 10500.0f},
+    {"      11.0", 11000.0f},
+    {"      11.5", 11500.0f},
+    {"      12.0", 12000.0f},
+    {"      12.5", 12500.0f},
+    {"      13.0", 13000.0f},
+    {"      13.5", 13500.0f},
+    {"      14.0", 14000.0f},
+    {"      14.5", 14500.0f},
+    {"      15.0", 15000.0f},
+    {"      15.5", 15500.0f},
+    {"      16.0", 16000.0f},
+    {"      16.5", 16500.0f},
+    {"      17.0", 17000.0f},
+    {"      17.5", 17500.0f},
+    {"      18.0", 18000.0f},
+    {"      18.5", 18500.0f},
+    {"      19.0", 19000.0f},
+    {"      19.5", 19500.0f},
+    {"      20.0", 20000.0f}};
 
 struct FilterResonanceData {
     float data;
@@ -2666,17 +3032,21 @@ struct Filter {
     uint8_t frequency;
     uint8_t resonance;
     uint8_t drive;
-    uint8_t dry;
-    uint8_t wet;
+    int8_t env;                                     // envelope follower depth -100..100 % (+-3 octaves)
+    uint8_t mix;                                    // 0..100 %: (1 - MIX) dry + MIX filtered
+    uint8_t lfoMix                                  = 0;        // LFO on MIX (0 = none, 1..10), read every audio block
+    uint8_t lfoFreq                                 = 0;        // LFO on FREQUENCY (log axis 20 Hz .. FREQUENCY)
+    uint8_t lfoRes                                  = 0;        // LFO on RESONANCE (Q 0.7 .. RESONANCE)
+    uint8_t lfoDrive                                = 0;        // LFO on DRIVE (0 .. DRIVE)
+    // optional LFOs on SLOPE (06 dB .. SLOPE) and ENV (0 .. ENV) (2026-11-26); ext global bytes 57-58, two per byte
+    uint8_t lfoSlope                                = 0;
+    uint8_t lfoEnv                                  = 0;
 
-    float dryFloat;
-    float wetFloat;
+    float dryFloat;                                 // derived from mix (1 - mix)
+    float wetFloat;                                 // derived from mix
 
     FilterGenTransition genTransition;
     FilterMixTransition mixTransition;
-
-    const bool limitMix                             = true;
-    const uint8_t limitMixData                      = 125;
 
     // standard biquad coefficients
     float b0                                        = 1.0f;
@@ -2698,11 +3068,17 @@ struct Filter {
         frequency = kInitialFilterFrequency;
         resonance = kInitialFilterResonance;
         drive = kInitialFilterDrive;
-        dry = kInitialFilterDry;
-        wet = kInitialFilterWet;
+        env = kInitialFilterEnv;
+        mix = kInitialFilterMix;
+        lfoMix = 0;
+        lfoFreq = 0;
+        lfoRes = 0;
+        lfoDrive = 0;
+        lfoSlope = 0;
+        lfoEnv = 0;
 
-        dryFloat = (float)dry / 100.0f;
-        wetFloat = (float)wet / 100.0f;
+        wetFloat = mixWet(mix);
+        dryFloat = mixDry(mix);
 
         calculateCoef();
         cleanMemory();
@@ -2791,6 +3167,10 @@ struct Filter {
         y2 = 0.0f;
     }
 
+    // MIX is linear inside the filter: (1 - MIX) dry + MIX filtered (UI_REDESIGN.md 3).
+    static float mixWet(uint8_t mix_) { return (float)mix_ * 0.01f; }
+    static float mixDry(uint8_t mix_) { return 1.0f - ((float)mix_ * 0.01f); }
+
     Filter(uint8_t num_) : num(num_) {}
     ~Filter() {}
 };
@@ -2800,10 +3180,10 @@ struct Filter {
 ////////////////////////////////////////////////////////////////////////////////
 
 const uint8_t kMinEqQ                               = 0;
-const uint8_t kMaxEqQ                               = 7;
+const uint8_t kMaxEqQ                               = 44;
 
 const uint8_t kMinEqFreq                            = 0;
-const uint8_t kMaxEqFreq                            = 46;
+const uint8_t kMaxEqFreq                            = 210;
 
 const uint8_t kMinEqGain                            = 0;
 const uint8_t kMaxEqGain                            = 36;
@@ -2812,14 +3192,14 @@ const bool kInitialEqActive                         = true;
 
 const uint8_t kEqGainZero                           = 24;
 
-const uint8_t kInitialEqFreqLowShelf                = 4;                        // 50 Hz
+const uint8_t kInitialEqFreqLowShelf                = 25;                        // 50 Hz
 const uint8_t kInitialEqGainLowShelf                = 28;                       // +4 dB
 
-const uint8_t kInitialEqFreqHighShelf               = 31;                       // 5 kHz
+const uint8_t kInitialEqFreqHighShelf               = 165;                       // 5 kHz
 const uint8_t kInitialEqGainHighShelf               = 20;                       // -4 dB
 
-const uint8_t kInitialEqQ                           = 0;
-const uint8_t kInitialEqFreqPeak[4]                 = {9, 12, 27, 29};
+const uint8_t kInitialEqQ                           = 10;
+const uint8_t kInitialEqFreqPeak[4]                 = {50, 75, 120, 150};
 const uint8_t kInitialEqGainPeak[4]                 = {26, 24, 24, 22};
 
 #define EQ_ANTI_DENORMAL                            1.0e-18f
@@ -2840,68 +3220,269 @@ struct EqQData {
 };
 
 const struct EqQData kEqQDataLibrary[] = {
-    {"        01", 1.0f}, 
-    {"        02", 2.0f}, 
-    {"        03", 3.0f}, 
-    {"        04", 4.0f}, 
-    {"        05", 5.0f}, 
-    {"        06", 6.0f}, 
-    {"        07", 7.0f}, 
-    {"        08", 8.0f}};
+    {"      0.50", 0.5f},
+    {"      0.55", 0.55f},
+    {"      0.60", 0.6f},
+    {"      0.65", 0.65f},
+    {"      0.70", 0.7f},
+    {"      0.75", 0.75f},
+    {"      0.80", 0.8f},
+    {"      0.85", 0.85f},
+    {"      0.90", 0.9f},
+    {"      0.95", 0.95f},
+    {"      1.00", 1.0f},
+    {"      1.10", 1.1f},
+    {"      1.20", 1.2f},
+    {"      1.30", 1.3f},
+    {"      1.40", 1.4f},
+    {"      1.50", 1.5f},
+    {"      1.60", 1.6f},
+    {"      1.70", 1.7f},
+    {"      1.80", 1.8f},
+    {"      1.90", 1.9f},
+    {"      2.00", 2.0f},
+    {"      2.25", 2.25f},
+    {"      2.50", 2.5f},
+    {"      2.75", 2.75f},
+    {"      3.00", 3.0f},
+    {"      3.25", 3.25f},
+    {"      3.50", 3.5f},
+    {"      3.75", 3.75f},
+    {"      4.00", 4.0f},
+    {"      4.25", 4.25f},
+    {"      4.50", 4.5f},
+    {"      4.75", 4.75f},
+    {"      5.00", 5.0f},
+    {"      5.25", 5.25f},
+    {"      5.50", 5.5f},
+    {"      5.75", 5.75f},
+    {"      6.00", 6.0f},
+    {"      6.25", 6.25f},
+    {"      6.50", 6.5f},
+    {"      6.75", 6.75f},
+    {"      7.00", 7.0f},
+    {"      7.25", 7.25f},
+    {"      7.50", 7.5f},
+    {"      7.75", 7.75f},
+    {"      8.00", 8.0f}};
 
 struct EqFreqData {
     char nameLongR[11];
-    uint16_t data;
+    float data;
 };
 
 const EqFreqData kEqFreqDataLibrary[] = {
-    {"      10Hz", 10}, 
-    {"      20Hz", 20}, 
-    {"      30Hz", 30}, 
-    {"      40Hz", 40}, 
-    {"      50Hz", 50}, 
-    {"      60Hz", 60}, 
-    {"      70Hz", 70}, 
-    {"      80Hz", 80}, 
-    {"      90Hz", 90}, 
-    {"     100Hz", 100}, 
-    {"     150Hz", 150}, 
-    {"     200Hz", 200}, 
-    {"     250Hz", 250}, 
-    {"     300Hz", 300}, 
-    {"     350Hz", 350}, 
-    {"     400Hz", 400}, 
-    {"     450Hz", 450}, 
-    {"     500Hz", 500}, 
-    {"     550Hz", 550}, 
-    {"     600Hz", 600}, 
-    {"     650Hz", 650}, 
-    {"     700Hz", 700}, 
-    {"     750Hz", 750}, 
-    {"     800Hz", 800}, 
-    {"     850Hz", 850}, 
-    {"     900Hz", 900}, 
-    {"     950Hz", 950}, 
-    {"      1kHz", 1000}, 
-    {"      2kHz", 2000}, 
-    {"      3kHz", 3000}, 
-    {"      4kHz", 4000}, 
-    {"      5kHz", 5000}, 
-    {"      6kHz", 6000}, 
-    {"      7kHz", 7000}, 
-    {"      8kHz", 8000}, 
-    {"      9kHz", 9000}, 
-    {"     10kHz", 10000}, 
-    {"     11kHz", 11000}, 
-    {"     12kHz", 12000}, 
-    {"     13kHz", 13000}, 
-    {"     14kHz", 14000}, 
-    {"     15kHz", 15000}, 
-    {"     16kHz", 16000}, 
-    {"     17kHz", 17000}, 
-    {"     18kHz", 18000}, 
-    {"     19kHz", 19000}, 
-    {"     20kHz", 20000}};
+    {"      20Hz", 20.0f},
+    {"      21Hz", 21.0f},
+    {"      22Hz", 22.0f},
+    {"      23Hz", 23.0f},
+    {"      24Hz", 24.0f},
+    {"      25Hz", 25.0f},
+    {"      26Hz", 26.0f},
+    {"      27Hz", 27.0f},
+    {"      28Hz", 28.0f},
+    {"      29Hz", 29.0f},
+    {"      30Hz", 30.0f},
+    {"      31Hz", 31.0f},
+    {"      32Hz", 32.0f},
+    {"      33Hz", 33.0f},
+    {"      34Hz", 34.0f},
+    {"      35Hz", 35.0f},
+    {"      36Hz", 36.0f},
+    {"      37Hz", 37.0f},
+    {"      38Hz", 38.0f},
+    {"      39Hz", 39.0f},
+    {"      40Hz", 40.0f},
+    {"      42Hz", 42.0f},
+    {"      44Hz", 44.0f},
+    {"      46Hz", 46.0f},
+    {"      48Hz", 48.0f},
+    {"      50Hz", 50.0f},
+    {"      52Hz", 52.0f},
+    {"      54Hz", 54.0f},
+    {"      56Hz", 56.0f},
+    {"      58Hz", 58.0f},
+    {"      60Hz", 60.0f},
+    {"      62Hz", 62.0f},
+    {"      64Hz", 64.0f},
+    {"      66Hz", 66.0f},
+    {"      68Hz", 68.0f},
+    {"      70Hz", 70.0f},
+    {"      72Hz", 72.0f},
+    {"      74Hz", 74.0f},
+    {"      76Hz", 76.0f},
+    {"      78Hz", 78.0f},
+    {"      80Hz", 80.0f},
+    {"      82Hz", 82.0f},
+    {"      84Hz", 84.0f},
+    {"      86Hz", 86.0f},
+    {"      88Hz", 88.0f},
+    {"      90Hz", 90.0f},
+    {"      92Hz", 92.0f},
+    {"      94Hz", 94.0f},
+    {"      96Hz", 96.0f},
+    {"      98Hz", 98.0f},
+    {"     100Hz", 100.0f},
+    {"     105Hz", 105.0f},
+    {"     110Hz", 110.0f},
+    {"     115Hz", 115.0f},
+    {"     120Hz", 120.0f},
+    {"     125Hz", 125.0f},
+    {"     130Hz", 130.0f},
+    {"     135Hz", 135.0f},
+    {"     140Hz", 140.0f},
+    {"     145Hz", 145.0f},
+    {"     150Hz", 150.0f},
+    {"     155Hz", 155.0f},
+    {"     160Hz", 160.0f},
+    {"     165Hz", 165.0f},
+    {"     170Hz", 170.0f},
+    {"     175Hz", 175.0f},
+    {"     180Hz", 180.0f},
+    {"     185Hz", 185.0f},
+    {"     190Hz", 190.0f},
+    {"     195Hz", 195.0f},
+    {"     200Hz", 200.0f},
+    {"     210Hz", 210.0f},
+    {"     220Hz", 220.0f},
+    {"     230Hz", 230.0f},
+    {"     240Hz", 240.0f},
+    {"     250Hz", 250.0f},
+    {"     260Hz", 260.0f},
+    {"     270Hz", 270.0f},
+    {"     280Hz", 280.0f},
+    {"     290Hz", 290.0f},
+    {"     300Hz", 300.0f},
+    {"     310Hz", 310.0f},
+    {"     320Hz", 320.0f},
+    {"     330Hz", 330.0f},
+    {"     340Hz", 340.0f},
+    {"     350Hz", 350.0f},
+    {"     360Hz", 360.0f},
+    {"     370Hz", 370.0f},
+    {"     380Hz", 380.0f},
+    {"     390Hz", 390.0f},
+    {"     400Hz", 400.0f},
+    {"     420Hz", 420.0f},
+    {"     440Hz", 440.0f},
+    {"     460Hz", 460.0f},
+    {"     480Hz", 480.0f},
+    {"     500Hz", 500.0f},
+    {"     520Hz", 520.0f},
+    {"     540Hz", 540.0f},
+    {"     560Hz", 560.0f},
+    {"     580Hz", 580.0f},
+    {"     600Hz", 600.0f},
+    {"     620Hz", 620.0f},
+    {"     640Hz", 640.0f},
+    {"     660Hz", 660.0f},
+    {"     680Hz", 680.0f},
+    {"     700Hz", 700.0f},
+    {"     720Hz", 720.0f},
+    {"     740Hz", 740.0f},
+    {"     760Hz", 760.0f},
+    {"     780Hz", 780.0f},
+    {"     800Hz", 800.0f},
+    {"     820Hz", 820.0f},
+    {"     840Hz", 840.0f},
+    {"     860Hz", 860.0f},
+    {"     880Hz", 880.0f},
+    {"     900Hz", 900.0f},
+    {"     920Hz", 920.0f},
+    {"     940Hz", 940.0f},
+    {"     960Hz", 960.0f},
+    {"     980Hz", 980.0f},
+    {"   1.00kHz", 1000.0f},
+    {"   1.05kHz", 1050.0f},
+    {"   1.10kHz", 1100.0f},
+    {"   1.15kHz", 1150.0f},
+    {"   1.20kHz", 1200.0f},
+    {"   1.25kHz", 1250.0f},
+    {"   1.30kHz", 1300.0f},
+    {"   1.35kHz", 1350.0f},
+    {"   1.40kHz", 1400.0f},
+    {"   1.45kHz", 1450.0f},
+    {"   1.50kHz", 1500.0f},
+    {"   1.55kHz", 1550.0f},
+    {"   1.60kHz", 1600.0f},
+    {"   1.65kHz", 1650.0f},
+    {"   1.70kHz", 1700.0f},
+    {"   1.75kHz", 1750.0f},
+    {"   1.80kHz", 1800.0f},
+    {"   1.85kHz", 1850.0f},
+    {"   1.90kHz", 1900.0f},
+    {"   1.95kHz", 1950.0f},
+    {"    2.0kHz", 2000.0f},
+    {"    2.1kHz", 2100.0f},
+    {"    2.2kHz", 2200.0f},
+    {"    2.3kHz", 2300.0f},
+    {"    2.4kHz", 2400.0f},
+    {"    2.5kHz", 2500.0f},
+    {"    2.6kHz", 2600.0f},
+    {"    2.7kHz", 2700.0f},
+    {"    2.8kHz", 2800.0f},
+    {"    2.9kHz", 2900.0f},
+    {"    3.0kHz", 3000.0f},
+    {"    3.1kHz", 3100.0f},
+    {"    3.2kHz", 3200.0f},
+    {"    3.3kHz", 3300.0f},
+    {"    3.4kHz", 3400.0f},
+    {"    3.5kHz", 3500.0f},
+    {"    3.6kHz", 3600.0f},
+    {"    3.7kHz", 3700.0f},
+    {"    3.8kHz", 3800.0f},
+    {"    3.9kHz", 3900.0f},
+    {"    4.0kHz", 4000.0f},
+    {"    4.2kHz", 4200.0f},
+    {"    4.4kHz", 4400.0f},
+    {"    4.6kHz", 4600.0f},
+    {"    4.8kHz", 4800.0f},
+    {"    5.0kHz", 5000.0f},
+    {"    5.2kHz", 5200.0f},
+    {"    5.4kHz", 5400.0f},
+    {"    5.6kHz", 5600.0f},
+    {"    5.8kHz", 5800.0f},
+    {"    6.0kHz", 6000.0f},
+    {"    6.2kHz", 6200.0f},
+    {"    6.4kHz", 6400.0f},
+    {"    6.6kHz", 6600.0f},
+    {"    6.8kHz", 6800.0f},
+    {"    7.0kHz", 7000.0f},
+    {"    7.2kHz", 7200.0f},
+    {"    7.4kHz", 7400.0f},
+    {"    7.6kHz", 7600.0f},
+    {"    7.8kHz", 7800.0f},
+    {"    8.0kHz", 8000.0f},
+    {"    8.2kHz", 8200.0f},
+    {"    8.4kHz", 8400.0f},
+    {"    8.6kHz", 8600.0f},
+    {"    8.8kHz", 8800.0f},
+    {"    9.0kHz", 9000.0f},
+    {"    9.2kHz", 9200.0f},
+    {"    9.4kHz", 9400.0f},
+    {"    9.6kHz", 9600.0f},
+    {"    9.8kHz", 9800.0f},
+    {"   10.0kHz", 10000.0f},
+    {"   10.5kHz", 10500.0f},
+    {"   11.0kHz", 11000.0f},
+    {"   11.5kHz", 11500.0f},
+    {"   12.0kHz", 12000.0f},
+    {"   12.5kHz", 12500.0f},
+    {"   13.0kHz", 13000.0f},
+    {"   13.5kHz", 13500.0f},
+    {"   14.0kHz", 14000.0f},
+    {"   14.5kHz", 14500.0f},
+    {"   15.0kHz", 15000.0f},
+    {"   15.5kHz", 15500.0f},
+    {"   16.0kHz", 16000.0f},
+    {"   16.5kHz", 16500.0f},
+    {"   17.0kHz", 17000.0f},
+    {"   17.5kHz", 17500.0f},
+    {"   18.0kHz", 18000.0f},
+    {"   18.5kHz", 18500.0f},
+    {"   19.0kHz", 19000.0f},
+    {"   19.5kHz", 19500.0f},
+    {"   20.0kHz", 20000.0f}};
 
     struct EqGainData {
     char nameLongR[11];
@@ -3040,7 +3621,7 @@ struct Eq {
 
     void calculateCoefPeak(uint8_t peakNum) { calculateCoef(EQ_PEAK, kEqFreqDataLibrary[freqPeak[peakNum]].data, kEqQDataLibrary[q].data, (float)kEqGainDataLibrary[gainPeak[peakNum]].data, filterPeak[peakNum]); }
 
-    void calculateCoef(uint8_t type, uint32_t freq, float Q, float gaindB, EqFilter& filter) {
+    void calculateCoef(uint8_t type, float freq, float Q, float gaindB, EqFilter& filter) {
         float A, alpha, cosw0;
         float b0_tmp, b1_tmp, b2_tmp, a0_tmp, a1_tmp, a2_tmp;
         A = powf(10.0f, gaindB * 0.025f);
@@ -3165,7 +3746,7 @@ static inline float processEqBiquad(EqFilter& f, float input, bool active) {
 const uint32_t kDelayBufferSize                     = 96000;
 
 const uint8_t kMinDelayTime                         = 0;
-const uint8_t kMaxDelayTime                         = 5;
+const uint8_t kMaxDelayTime                         = 10;
 
 const uint8_t kMinDelayLevel                        = 0;
 const uint8_t kMaxDelayLevel                        = 80;
@@ -3186,7 +3767,7 @@ const uint32_t kMinDelayInterval                    = 0;
 const uint32_t kMaxDelayInterval                    = kDelaySize - 1;
 
 const bool kInitialDelayActive                      = false;
-const uint8_t kInitialDelayTime                     = 2;
+const uint8_t kInitialDelayTime                     = 5;    // 1/8
 const uint8_t kInitialDelayLevel                    = 50;
 const uint8_t kInitialDelayFeedback                 = 25;
 const uint8_t kInitialDelayDamping                  = 30;
@@ -3198,13 +3779,24 @@ struct DelayTimeData {
     float data;
 };
 
+// TIME as note values, data = length in beats (1/4 = one beat; T = triplet, D = dotted). UI_REDESIGN.md 9.
+// Older files stored 1/8 .. 1/1 of a beat (6 values): converted in the file step.
 const struct DelayTimeData kDelayTimeDataLibrary[] = {
-    {"       1/8", 0.1250f},
-    {"       1/6", 0.1666f},
-    {"       1/4", 0.2500f},
-    {"       1/3", 0.3333f},
-    {"       1/2", 0.5000f},
-    {"       1/1", 1.0000f}};
+    {"      1/32", 0.1250f},
+    {"     1/16T", 0.1667f},
+    {"      1/16", 0.2500f},
+    {"      1/8T", 0.3333f},
+    {"     1/16D", 0.3750f},
+    {"       1/8", 0.5000f},
+    {"      1/4T", 0.6667f},
+    {"      1/8D", 0.7500f},
+    {"       1/4", 1.0000f},
+    {"      1/4D", 1.5000f},
+    {"       1/2", 2.0000f}};
+
+// Effect E / F (tabs 7 / 8, UI_REDESIGN.md 6): REVERB = send from the effect return to the reverb,
+// MIX = return level. The per-type eDry / fWet fields keep these two values.
+const uint8_t kInitialEffectReverb                  = 100;   // the effect return reaches the reverb as in the old serial chain (2026-11-26)
 
 struct Delay {
     // --- State & Menu Parameters ---
@@ -3242,7 +3834,7 @@ struct Delay {
         bLevel = kInitialDelayLevel;
         cFeedback = kInitialDelayFeedback;
         dDamping = kInitialDelayDamping;
-        eDry = kInitialDelayDry;
+        eDry = kInitialEffectReverb;                   // E = REVERB send (was DRY)
         fWet = kInitialDelayWet;
 
         // Reset filter and pointer state to deterministic startup values.
@@ -3262,9 +3854,10 @@ void update(uint16_t tempo) {
     level = kNumberDataLibrary[bLevel].stdMultiplier;
     feedback = kNumberDataLibrary[cFeedback].stdMultiplier;
 
-    // Formula: (seconds_per_bar * sample_rate) * subdivision_multiplier
+    // Formula: (seconds per beat * sample_rate) * TIME in beats (the name says Bar; it is one beat)
     const float samplesPerBar = (60.0f * AUDIO_SAMPLE_RATE) / static_cast<float>(tempo);
     lag = static_cast<uint32_t>(samplesPerBar * time);
+    if (lag > kDelayBufferSize - 1) lag = kDelayBufferSize - 1;  // long TIME at a slow tempo: the buffer (~2.18 s) is the limit
     
     // Pointer wrapping logic
     int32_t playPos = static_cast<int32_t>(recordInterval) - static_cast<int32_t>(lag);
@@ -3288,13 +3881,13 @@ void update(uint16_t tempo) {
 const uint16_t kChorusBufferSize                    = 5000;
 
 const uint8_t kMinChorusTime                        = 0;
-const uint8_t kMaxChorusTime                        = 8;
+const uint8_t kMaxChorusTime                        = 80;
 
 const uint8_t kMinChorusFeedback                    = 0;
-const uint8_t kMaxChorusFeedback                    = 19;
+const uint8_t kMaxChorusFeedback                    = 95;
 
 const uint8_t kMinChorusRate                        = 0;
-const uint8_t kMaxChorusRate                        = 25;
+const uint8_t kMaxChorusRate                        = 85;
 
 const uint8_t kMinChorusDepth                       = 0;
 const uint8_t kMaxChorusDepth                       = 100;
@@ -3307,11 +3900,11 @@ const uint8_t kMaxChorusWet                         = 100;
 
 const bool kInitialChorusActive                     = false;
 const uint8_t kInitialChorusTime                    = 0;
-const uint8_t kInitialChorusFeedback                = 5;
+const uint8_t kInitialChorusFeedback                = 25;
 const uint8_t kInitialChorusDepth                   = 80;
-const uint8_t kInitialChorusRate                    = 4;
+const uint8_t kInitialChorusRate                    = 25;
 const uint8_t kInitialChorusDry                     = 75;
-const uint8_t kInitialChorusWet                     = 75;
+const uint8_t kInitialChorusWet                     = 50;    // MIX: half dry / half wet, the deepest chorus (old DRY 75 + WET 75)
 
 struct ChorusTimeData {
     char nameLongR[11];
@@ -3319,15 +3912,87 @@ struct ChorusTimeData {
 };
 
 const struct ChorusTimeData kChorusTimeDataLibrary[] = {
-    {"        10", 0.010f},
-    {"        15", 0.015f},
-    {"        20", 0.020f},
-    {"        25", 0.025f},
-    {"        30", 0.030f},
-    {"        35", 0.035f},
-    {"        40", 0.040f},
-    {"        45", 0.045f},
-    {"        50", 0.050f}};
+    {"      10.0", 0.01f},
+    {"      10.5", 0.0105f},
+    {"      11.0", 0.011f},
+    {"      11.5", 0.0115f},
+    {"      12.0", 0.012f},
+    {"      12.5", 0.0125f},
+    {"      13.0", 0.013f},
+    {"      13.5", 0.0135f},
+    {"      14.0", 0.014f},
+    {"      14.5", 0.0145f},
+    {"      15.0", 0.015f},
+    {"      15.5", 0.0155f},
+    {"      16.0", 0.016f},
+    {"      16.5", 0.0165f},
+    {"      17.0", 0.017f},
+    {"      17.5", 0.0175f},
+    {"      18.0", 0.018f},
+    {"      18.5", 0.0185f},
+    {"      19.0", 0.019f},
+    {"      19.5", 0.0195f},
+    {"      20.0", 0.02f},
+    {"      20.5", 0.0205f},
+    {"      21.0", 0.021f},
+    {"      21.5", 0.0215f},
+    {"      22.0", 0.022f},
+    {"      22.5", 0.0225f},
+    {"      23.0", 0.023f},
+    {"      23.5", 0.0235f},
+    {"      24.0", 0.024f},
+    {"      24.5", 0.0245f},
+    {"      25.0", 0.025f},
+    {"      25.5", 0.0255f},
+    {"      26.0", 0.026f},
+    {"      26.5", 0.0265f},
+    {"      27.0", 0.027f},
+    {"      27.5", 0.0275f},
+    {"      28.0", 0.028f},
+    {"      28.5", 0.0285f},
+    {"      29.0", 0.029f},
+    {"      29.5", 0.0295f},
+    {"      30.0", 0.03f},
+    {"      30.5", 0.0305f},
+    {"      31.0", 0.031f},
+    {"      31.5", 0.0315f},
+    {"      32.0", 0.032f},
+    {"      32.5", 0.0325f},
+    {"      33.0", 0.033f},
+    {"      33.5", 0.0335f},
+    {"      34.0", 0.034f},
+    {"      34.5", 0.0345f},
+    {"      35.0", 0.035f},
+    {"      35.5", 0.0355f},
+    {"      36.0", 0.036f},
+    {"      36.5", 0.0365f},
+    {"      37.0", 0.037f},
+    {"      37.5", 0.0375f},
+    {"      38.0", 0.038f},
+    {"      38.5", 0.0385f},
+    {"      39.0", 0.039f},
+    {"      39.5", 0.0395f},
+    {"      40.0", 0.04f},
+    {"      40.5", 0.0405f},
+    {"      41.0", 0.041f},
+    {"      41.5", 0.0415f},
+    {"      42.0", 0.042f},
+    {"      42.5", 0.0425f},
+    {"      43.0", 0.043f},
+    {"      43.5", 0.0435f},
+    {"      44.0", 0.044f},
+    {"      44.5", 0.0445f},
+    {"      45.0", 0.045f},
+    {"      45.5", 0.0455f},
+    {"      46.0", 0.046f},
+    {"      46.5", 0.0465f},
+    {"      47.0", 0.047f},
+    {"      47.5", 0.0475f},
+    {"      48.0", 0.048f},
+    {"      48.5", 0.0485f},
+    {"      49.0", 0.049f},
+    {"      49.5", 0.0495f},
+    {"      50.0", 0.05f}};
 
 struct ChorusFeedbackData {
     char nameLongR[11];
@@ -3335,27 +4000,102 @@ struct ChorusFeedbackData {
 };
 
 const struct ChorusFeedbackData kChorusFeedbackDataLibrary[] = {
-    {"        00", 0.00f}, 
-    {"        05", 0.05f}, 
-    {"        10", 0.10f}, 
-    {"        15", 0.15f}, 
-    {"        20", 0.20f}, 
-    {"        25", 0.25f}, 
-    {"        30", 0.30f}, 
-    {"        35", 0.35f}, 
-    {"        40", 0.40f}, 
-    {"        45", 0.45f}, 
-    {"        50", 0.50f}, 
-    {"        55", 0.55f}, 
-    {"        60", 0.60f}, 
-    {"        65", 0.65f}, 
-    {"        70", 0.70f}, 
-    {"        75", 0.75f}, 
-    {"        80", 0.80f}, 
-    {"        85", 0.85f}, 
-    {"        90", 0.90f}, 
-    {"        95", 0.95f}, 
-    {"       100", 1.00f}};
+    {"        00", 0.0f},
+    {"        01", 0.01f},
+    {"        02", 0.02f},
+    {"        03", 0.03f},
+    {"        04", 0.04f},
+    {"        05", 0.05f},
+    {"        06", 0.06f},
+    {"        07", 0.07f},
+    {"        08", 0.08f},
+    {"        09", 0.09f},
+    {"        10", 0.1f},
+    {"        11", 0.11f},
+    {"        12", 0.12f},
+    {"        13", 0.13f},
+    {"        14", 0.14f},
+    {"        15", 0.15f},
+    {"        16", 0.16f},
+    {"        17", 0.17f},
+    {"        18", 0.18f},
+    {"        19", 0.19f},
+    {"        20", 0.2f},
+    {"        21", 0.21f},
+    {"        22", 0.22f},
+    {"        23", 0.23f},
+    {"        24", 0.24f},
+    {"        25", 0.25f},
+    {"        26", 0.26f},
+    {"        27", 0.27f},
+    {"        28", 0.28f},
+    {"        29", 0.29f},
+    {"        30", 0.3f},
+    {"        31", 0.31f},
+    {"        32", 0.32f},
+    {"        33", 0.33f},
+    {"        34", 0.34f},
+    {"        35", 0.35f},
+    {"        36", 0.36f},
+    {"        37", 0.37f},
+    {"        38", 0.38f},
+    {"        39", 0.39f},
+    {"        40", 0.4f},
+    {"        41", 0.41f},
+    {"        42", 0.42f},
+    {"        43", 0.43f},
+    {"        44", 0.44f},
+    {"        45", 0.45f},
+    {"        46", 0.46f},
+    {"        47", 0.47f},
+    {"        48", 0.48f},
+    {"        49", 0.49f},
+    {"        50", 0.5f},
+    {"        51", 0.51f},
+    {"        52", 0.52f},
+    {"        53", 0.53f},
+    {"        54", 0.54f},
+    {"        55", 0.55f},
+    {"        56", 0.56f},
+    {"        57", 0.57f},
+    {"        58", 0.58f},
+    {"        59", 0.59f},
+    {"        60", 0.6f},
+    {"        61", 0.61f},
+    {"        62", 0.62f},
+    {"        63", 0.63f},
+    {"        64", 0.64f},
+    {"        65", 0.65f},
+    {"        66", 0.66f},
+    {"        67", 0.67f},
+    {"        68", 0.68f},
+    {"        69", 0.69f},
+    {"        70", 0.7f},
+    {"        71", 0.71f},
+    {"        72", 0.72f},
+    {"        73", 0.73f},
+    {"        74", 0.74f},
+    {"        75", 0.75f},
+    {"        76", 0.76f},
+    {"        77", 0.77f},
+    {"        78", 0.78f},
+    {"        79", 0.79f},
+    {"        80", 0.8f},
+    {"        81", 0.81f},
+    {"        82", 0.82f},
+    {"        83", 0.83f},
+    {"        84", 0.84f},
+    {"        85", 0.85f},
+    {"        86", 0.86f},
+    {"        87", 0.87f},
+    {"        88", 0.88f},
+    {"        89", 0.89f},
+    {"        90", 0.9f},
+    {"        91", 0.91f},
+    {"        92", 0.92f},
+    {"        93", 0.93f},
+    {"        94", 0.94f},
+    {"        95", 0.95f}};
 
 struct ChorusRateData {
     char nameLongR[11];
@@ -3363,32 +4103,92 @@ struct ChorusRateData {
 };
 
 const struct ChorusRateData kChorusRateDataLibrary[] = {
-    {"       0.1", 0.10f}, 
-    {"       0.2", 0.20f}, 
-    {"       0.3", 0.30f}, 
-    {"       0.4", 0.40f}, 
-    {"       0.5", 0.50f}, 
-    {"       0.6", 0.60f}, 
-    {"       0.7", 0.70f}, 
-    {"       0.8", 0.80f}, 
-    {"       0.9", 0.90f}, 
-    {"       1.0", 1.00f}, 
-    {"       1.5", 1.50f}, 
-    {"       2.0", 2.00f}, 
-    {"       2.5", 2.50f}, 
-    {"       3.0", 3.00f}, 
-    {"       3.5", 3.50f}, 
-    {"       4.0", 4.00f}, 
-    {"       4.5", 4.50f}, 
-    {"       5.0", 5.00f}, 
-    {"       5.5", 5.50f}, 
-    {"       6.0", 6.00f}, 
-    {"       6.5", 6.50f}, 
-    {"       7.0", 7.00f}, 
-    {"       7.5", 7.50f}, 
-    {"       8.0", 8.00f}, 
-    {"       8.5", 8.50f}, 
-    {"       9.0", 9.00f}};
+    {"      0.10", 0.1f},
+    {"      0.11", 0.11f},
+    {"      0.12", 0.12f},
+    {"      0.13", 0.13f},
+    {"      0.14", 0.14f},
+    {"      0.15", 0.15f},
+    {"      0.16", 0.16f},
+    {"      0.17", 0.17f},
+    {"      0.18", 0.18f},
+    {"      0.19", 0.19f},
+    {"      0.20", 0.2f},
+    {"      0.22", 0.22f},
+    {"      0.24", 0.24f},
+    {"      0.26", 0.26f},
+    {"      0.28", 0.28f},
+    {"      0.30", 0.3f},
+    {"      0.32", 0.32f},
+    {"      0.34", 0.34f},
+    {"      0.36", 0.36f},
+    {"      0.38", 0.38f},
+    {"      0.40", 0.4f},
+    {"      0.42", 0.42f},
+    {"      0.44", 0.44f},
+    {"      0.46", 0.46f},
+    {"      0.48", 0.48f},
+    {"      0.50", 0.5f},
+    {"      0.55", 0.55f},
+    {"      0.60", 0.6f},
+    {"      0.65", 0.65f},
+    {"      0.70", 0.7f},
+    {"      0.75", 0.75f},
+    {"      0.80", 0.8f},
+    {"      0.85", 0.85f},
+    {"      0.90", 0.9f},
+    {"      0.95", 0.95f},
+    {"       1.0", 1.0f},
+    {"       1.1", 1.1f},
+    {"       1.2", 1.2f},
+    {"       1.3", 1.3f},
+    {"       1.4", 1.4f},
+    {"       1.5", 1.5f},
+    {"       1.6", 1.6f},
+    {"       1.7", 1.7f},
+    {"       1.8", 1.8f},
+    {"       1.9", 1.9f},
+    {"       2.0", 2.0f},
+    {"       2.1", 2.1f},
+    {"       2.2", 2.2f},
+    {"       2.3", 2.3f},
+    {"       2.4", 2.4f},
+    {"       2.5", 2.5f},
+    {"       2.6", 2.6f},
+    {"       2.7", 2.7f},
+    {"       2.8", 2.8f},
+    {"       2.9", 2.9f},
+    {"       3.0", 3.0f},
+    {"       3.2", 3.2f},
+    {"       3.4", 3.4f},
+    {"       3.6", 3.6f},
+    {"       3.8", 3.8f},
+    {"       4.0", 4.0f},
+    {"       4.2", 4.2f},
+    {"       4.4", 4.4f},
+    {"       4.6", 4.6f},
+    {"       4.8", 4.8f},
+    {"       5.0", 5.0f},
+    {"       5.2", 5.2f},
+    {"       5.4", 5.4f},
+    {"       5.6", 5.6f},
+    {"       5.8", 5.8f},
+    {"       6.0", 6.0f},
+    {"       6.2", 6.2f},
+    {"       6.4", 6.4f},
+    {"       6.6", 6.6f},
+    {"       6.8", 6.8f},
+    {"       7.0", 7.0f},
+    {"       7.2", 7.2f},
+    {"       7.4", 7.4f},
+    {"       7.6", 7.6f},
+    {"       7.8", 7.8f},
+    {"       8.0", 8.0f},
+    {"       8.2", 8.2f},
+    {"       8.4", 8.4f},
+    {"       8.6", 8.6f},
+    {"       8.8", 8.8f},
+    {"       9.0", 9.0f}};
 
 struct ChorusDelay {
     float time;
@@ -3439,7 +4239,7 @@ struct Chorus {
         bFeedback = kInitialChorusFeedback;
         cRate = kInitialChorusRate;
         dDepth = kInitialChorusDepth;
-        eDry = kInitialChorusDry;
+        eDry = kInitialEffectReverb;                   // E = REVERB send (was DRY)
         fWet = kInitialChorusWet;
 
         update();
@@ -3494,13 +4294,13 @@ struct Chorus {
 const uint16_t kFlangerBufferSize                   = 250;
 
 const uint8_t kMinFlangerTime                       = 0;
-const uint8_t kMaxFlangerTime                       = 8;
+const uint8_t kMaxFlangerTime                       = 40;
 
 const uint8_t kMinFlangerFeedback                   = 0;
-const uint8_t kMaxFlangerFeedback                   = 19;
+const uint8_t kMaxFlangerFeedback                   = 95;
 
 const uint8_t kMinFlangerRate                       = 0;
-const uint8_t kMaxFlangerRate                       = 25;
+const uint8_t kMaxFlangerRate                       = 85;
 
 const uint8_t kMinFlangerWidth                      = 0;
 const uint8_t kMaxFlangerWidth                      = 100;
@@ -3512,12 +4312,12 @@ const uint8_t kMinFlangerWet                        = 0;
 const uint8_t kMaxFlangerWet                        = 100;
 
 const bool kInitialFlangerActive                    = false;
-const uint8_t kInitialFlangerTime                   = 3;
-const uint8_t kInitialFlangerFeedback               = 5;
-const uint8_t kInitialFlangerRate                   = 4;
+const uint8_t kInitialFlangerTime                   = 15;
+const uint8_t kInitialFlangerFeedback               = 25;
+const uint8_t kInitialFlangerRate                   = 25;
 const uint8_t kInitialFlangerWidth                  = 80;
 const uint8_t kInitialFlangerDry                    = 75;
-const uint8_t kInitialFlangerWet                    = 75;
+const uint8_t kInitialFlangerWet                    = 50;    // MIX: deepest comb (old DRY 75 + WET 75)
 
 struct FlangerTimeData {
     char nameLongR[11];
@@ -3525,15 +4325,47 @@ struct FlangerTimeData {
 };
 
 const struct FlangerTimeData kFlangerTimeDataLibrary[] = {
-    {"       1.0", 0.0010f},
+    {"       1.0", 0.001f},
+    {"       1.1", 0.0011f},
+    {"       1.2", 0.0012f},
+    {"       1.3", 0.0013f},
+    {"       1.4", 0.0014f},
     {"       1.5", 0.0015f},
-    {"       2.0", 0.0020f},
+    {"       1.6", 0.0016f},
+    {"       1.7", 0.0017f},
+    {"       1.8", 0.0018f},
+    {"       1.9", 0.0019f},
+    {"       2.0", 0.002f},
+    {"       2.1", 0.0021f},
+    {"       2.2", 0.0022f},
+    {"       2.3", 0.0023f},
+    {"       2.4", 0.0024f},
     {"       2.5", 0.0025f},
-    {"       3.0", 0.0030f},
+    {"       2.6", 0.0026f},
+    {"       2.7", 0.0027f},
+    {"       2.8", 0.0028f},
+    {"       2.9", 0.0029f},
+    {"       3.0", 0.003f},
+    {"       3.1", 0.0031f},
+    {"       3.2", 0.0032f},
+    {"       3.3", 0.0033f},
+    {"       3.4", 0.0034f},
     {"       3.5", 0.0035f},
-    {"       4.0", 0.0040f},
+    {"       3.6", 0.0036f},
+    {"       3.7", 0.0037f},
+    {"       3.8", 0.0038f},
+    {"       3.9", 0.0039f},
+    {"       4.0", 0.004f},
+    {"       4.1", 0.0041f},
+    {"       4.2", 0.0042f},
+    {"       4.3", 0.0043f},
+    {"       4.4", 0.0044f},
     {"       4.5", 0.0045f},
-    {"       5.0", 0.0050f}};
+    {"       4.6", 0.0046f},
+    {"       4.7", 0.0047f},
+    {"       4.8", 0.0048f},
+    {"       4.9", 0.0049f},
+    {"       5.0", 0.005f}};
 
 struct FlangerFeedbackData {
     char nameLongR[11];
@@ -3541,27 +4373,102 @@ struct FlangerFeedbackData {
 };
 
 const struct FlangerFeedbackData kFlangerFeedbackDataLibrary[] = {
-    {"        00", 0.00f}, 
-    {"        05", 0.05f}, 
-    {"        10", 0.10f}, 
-    {"        15", 0.15f}, 
-    {"        20", 0.20f}, 
-    {"        25", 0.25f}, 
-    {"        30", 0.30f}, 
-    {"        35", 0.35f}, 
-    {"        40", 0.40f}, 
-    {"        45", 0.45f}, 
-    {"        50", 0.50f}, 
-    {"        55", 0.55f}, 
-    {"        60", 0.60f}, 
-    {"        65", 0.65f}, 
-    {"        70", 0.70f}, 
-    {"        75", 0.75f}, 
-    {"        80", 0.80f}, 
-    {"        85", 0.85f}, 
-    {"        90", 0.90f}, 
-    {"        95", 0.95f}, 
-    {"       100", 1.00f}};
+    {"        00", 0.0f},
+    {"        01", 0.01f},
+    {"        02", 0.02f},
+    {"        03", 0.03f},
+    {"        04", 0.04f},
+    {"        05", 0.05f},
+    {"        06", 0.06f},
+    {"        07", 0.07f},
+    {"        08", 0.08f},
+    {"        09", 0.09f},
+    {"        10", 0.1f},
+    {"        11", 0.11f},
+    {"        12", 0.12f},
+    {"        13", 0.13f},
+    {"        14", 0.14f},
+    {"        15", 0.15f},
+    {"        16", 0.16f},
+    {"        17", 0.17f},
+    {"        18", 0.18f},
+    {"        19", 0.19f},
+    {"        20", 0.2f},
+    {"        21", 0.21f},
+    {"        22", 0.22f},
+    {"        23", 0.23f},
+    {"        24", 0.24f},
+    {"        25", 0.25f},
+    {"        26", 0.26f},
+    {"        27", 0.27f},
+    {"        28", 0.28f},
+    {"        29", 0.29f},
+    {"        30", 0.3f},
+    {"        31", 0.31f},
+    {"        32", 0.32f},
+    {"        33", 0.33f},
+    {"        34", 0.34f},
+    {"        35", 0.35f},
+    {"        36", 0.36f},
+    {"        37", 0.37f},
+    {"        38", 0.38f},
+    {"        39", 0.39f},
+    {"        40", 0.4f},
+    {"        41", 0.41f},
+    {"        42", 0.42f},
+    {"        43", 0.43f},
+    {"        44", 0.44f},
+    {"        45", 0.45f},
+    {"        46", 0.46f},
+    {"        47", 0.47f},
+    {"        48", 0.48f},
+    {"        49", 0.49f},
+    {"        50", 0.5f},
+    {"        51", 0.51f},
+    {"        52", 0.52f},
+    {"        53", 0.53f},
+    {"        54", 0.54f},
+    {"        55", 0.55f},
+    {"        56", 0.56f},
+    {"        57", 0.57f},
+    {"        58", 0.58f},
+    {"        59", 0.59f},
+    {"        60", 0.6f},
+    {"        61", 0.61f},
+    {"        62", 0.62f},
+    {"        63", 0.63f},
+    {"        64", 0.64f},
+    {"        65", 0.65f},
+    {"        66", 0.66f},
+    {"        67", 0.67f},
+    {"        68", 0.68f},
+    {"        69", 0.69f},
+    {"        70", 0.7f},
+    {"        71", 0.71f},
+    {"        72", 0.72f},
+    {"        73", 0.73f},
+    {"        74", 0.74f},
+    {"        75", 0.75f},
+    {"        76", 0.76f},
+    {"        77", 0.77f},
+    {"        78", 0.78f},
+    {"        79", 0.79f},
+    {"        80", 0.8f},
+    {"        81", 0.81f},
+    {"        82", 0.82f},
+    {"        83", 0.83f},
+    {"        84", 0.84f},
+    {"        85", 0.85f},
+    {"        86", 0.86f},
+    {"        87", 0.87f},
+    {"        88", 0.88f},
+    {"        89", 0.89f},
+    {"        90", 0.9f},
+    {"        91", 0.91f},
+    {"        92", 0.92f},
+    {"        93", 0.93f},
+    {"        94", 0.94f},
+    {"        95", 0.95f}};
 
 struct FlangerRateData {
     char nameLongR[11];
@@ -3569,32 +4476,92 @@ struct FlangerRateData {
 };
 
 const struct FlangerRateData kFlangerRateDataLibrary[] = {
-    {"       0.1", 0.10f}, 
-    {"       0.2", 0.20f}, 
-    {"       0.3", 0.30f}, 
-    {"       0.4", 0.40f}, 
-    {"       0.5", 0.50f}, 
-    {"       0.6", 0.60f}, 
-    {"       0.7", 0.70f}, 
-    {"       0.8", 0.80f}, 
-    {"       0.9", 0.90f}, 
-    {"       1.0", 1.00f}, 
-    {"       1.5", 1.50f}, 
-    {"       2.0", 2.00f}, 
-    {"       2.5", 2.50f}, 
-    {"       3.0", 3.00f}, 
-    {"       3.5", 3.50f}, 
-    {"       4.0", 4.00f}, 
-    {"       4.5", 4.50f}, 
-    {"       5.0", 5.00f}, 
-    {"       5.5", 5.50f}, 
-    {"       6.0", 6.00f}, 
-    {"       6.5", 6.50f}, 
-    {"       7.0", 7.00f}, 
-    {"       7.5", 7.50f}, 
-    {"       8.0", 8.00f}, 
-    {"       8.5", 8.50f}, 
-    {"       9.0", 9.00f}};
+    {"      0.10", 0.1f},
+    {"      0.11", 0.11f},
+    {"      0.12", 0.12f},
+    {"      0.13", 0.13f},
+    {"      0.14", 0.14f},
+    {"      0.15", 0.15f},
+    {"      0.16", 0.16f},
+    {"      0.17", 0.17f},
+    {"      0.18", 0.18f},
+    {"      0.19", 0.19f},
+    {"      0.20", 0.2f},
+    {"      0.22", 0.22f},
+    {"      0.24", 0.24f},
+    {"      0.26", 0.26f},
+    {"      0.28", 0.28f},
+    {"      0.30", 0.3f},
+    {"      0.32", 0.32f},
+    {"      0.34", 0.34f},
+    {"      0.36", 0.36f},
+    {"      0.38", 0.38f},
+    {"      0.40", 0.4f},
+    {"      0.42", 0.42f},
+    {"      0.44", 0.44f},
+    {"      0.46", 0.46f},
+    {"      0.48", 0.48f},
+    {"      0.50", 0.5f},
+    {"      0.55", 0.55f},
+    {"      0.60", 0.6f},
+    {"      0.65", 0.65f},
+    {"      0.70", 0.7f},
+    {"      0.75", 0.75f},
+    {"      0.80", 0.8f},
+    {"      0.85", 0.85f},
+    {"      0.90", 0.9f},
+    {"      0.95", 0.95f},
+    {"       1.0", 1.0f},
+    {"       1.1", 1.1f},
+    {"       1.2", 1.2f},
+    {"       1.3", 1.3f},
+    {"       1.4", 1.4f},
+    {"       1.5", 1.5f},
+    {"       1.6", 1.6f},
+    {"       1.7", 1.7f},
+    {"       1.8", 1.8f},
+    {"       1.9", 1.9f},
+    {"       2.0", 2.0f},
+    {"       2.1", 2.1f},
+    {"       2.2", 2.2f},
+    {"       2.3", 2.3f},
+    {"       2.4", 2.4f},
+    {"       2.5", 2.5f},
+    {"       2.6", 2.6f},
+    {"       2.7", 2.7f},
+    {"       2.8", 2.8f},
+    {"       2.9", 2.9f},
+    {"       3.0", 3.0f},
+    {"       3.2", 3.2f},
+    {"       3.4", 3.4f},
+    {"       3.6", 3.6f},
+    {"       3.8", 3.8f},
+    {"       4.0", 4.0f},
+    {"       4.2", 4.2f},
+    {"       4.4", 4.4f},
+    {"       4.6", 4.6f},
+    {"       4.8", 4.8f},
+    {"       5.0", 5.0f},
+    {"       5.2", 5.2f},
+    {"       5.4", 5.4f},
+    {"       5.6", 5.6f},
+    {"       5.8", 5.8f},
+    {"       6.0", 6.0f},
+    {"       6.2", 6.2f},
+    {"       6.4", 6.4f},
+    {"       6.6", 6.6f},
+    {"       6.8", 6.8f},
+    {"       7.0", 7.0f},
+    {"       7.2", 7.2f},
+    {"       7.4", 7.4f},
+    {"       7.6", 7.6f},
+    {"       7.8", 7.8f},
+    {"       8.0", 8.0f},
+    {"       8.2", 8.2f},
+    {"       8.4", 8.4f},
+    {"       8.6", 8.6f},
+    {"       8.8", 8.8f},
+    {"       9.0", 9.0f}};
 
 struct Flanger {
     // --- State & Menu Parameters ---
@@ -3632,7 +4599,7 @@ struct Flanger {
         bFeedback = kInitialFlangerFeedback;
         cRate = kInitialFlangerRate;
         dWidth = kInitialFlangerWidth;
-        eDry = kInitialFlangerDry;
+        eDry = kInitialEffectReverb;                   // E = REVERB send (was DRY)
         fWet = kInitialFlangerWet;
 
         // Fetch data from libraries
@@ -3689,13 +4656,13 @@ struct Flanger {
 ////////////////////////////////////////////////////////////////////////////////
 
 const uint8_t kMinPhaserStartFreq                   = 0;
-const uint8_t kMaxPhaserStartFreq                   = 46;
+const uint8_t kMaxPhaserStartFreq                   = 210;
 
 const uint8_t kMinPhaserEndFreq                     = 0;
-const uint8_t kMaxPhaserEndFreq                     = 46;
+const uint8_t kMaxPhaserEndFreq                     = 210;
 
 const uint8_t kMinPhaserRate                        = 0;
-const uint8_t kMaxPhaserRate                        = 25;
+const uint8_t kMaxPhaserRate                        = 85;
 
 const uint8_t kMinPhaserFeedback                    = 0;
 const uint8_t kMaxPhaserFeedback                    = 100;
@@ -3707,66 +4674,230 @@ const uint8_t kMinPhaserWet                         = 0;
 const uint8_t kMaxPhaserWet                         = 100;
 
 const bool kInitialPhaserActive                     = false;
-const uint8_t kInitialPhaserStartFreq               = 27;
-const uint8_t kInitialPhaserEndFreq                 = 31;
-const uint8_t kInitialPhaserRate                    = 4;
+const uint8_t kInitialPhaserStartFreq               = 120;
+const uint8_t kInitialPhaserEndFreq                 = 165;
+const uint8_t kInitialPhaserRate                    = 25;
 const uint8_t kInitialPhaserFeedback                = 50;
 const uint8_t kInitialPhaserDry                     = 75;
-const uint8_t kInitialPhaserWet                     = 75;
+const uint8_t kInitialPhaserWet                     = 50;    // MIX: deepest notches (old DRY 75 + WET 75)
 
 struct PhaserFreqData {
     char nameLongR[11];
-    uint16_t data;
+    float data;
 };
 
 const struct PhaserFreqData kPhaserFreqDataLibrary[] = {
-    {"        10", 10}, 
-    {"        20", 20}, 
-    {"        30", 30}, 
-    {"        40", 40}, 
-    {"        50", 50}, 
-    {"        60", 60}, 
-    {"        70", 70}, 
-    {"        80", 80}, 
-    {"        90", 90}, 
-    {"       100", 100}, 
-    {"       150", 150}, 
-    {"       200", 200}, 
-    {"       250", 250}, 
-    {"       300", 300}, 
-    {"       350", 350}, 
-    {"       400", 400}, 
-    {"       450", 450}, 
-    {"       500", 500}, 
-    {"       550", 550}, 
-    {"       600", 600}, 
-    {"       650", 650}, 
-    {"       700", 700}, 
-    {"       750", 750}, 
-    {"       800", 800}, 
-    {"       850", 850}, 
-    {"       900", 900}, 
-    {"       950", 950}, 
-    {"        1K", 1000}, 
-    {"        2K", 2000}, 
-    {"        3K", 3000}, 
-    {"        4K", 4000}, 
-    {"        5K", 5000}, 
-    {"        6K", 6000}, 
-    {"        7K", 7000}, 
-    {"        8K", 8000}, 
-    {"        9K", 9000}, 
-    {"       10K", 10000}, 
-    {"       11K", 11000}, 
-    {"       12K", 12000}, 
-    {"       13K", 13000}, 
-    {"       14K", 14000}, 
-    {"       15K", 15000},
-    {"       16K", 16000}, 
-    {"       17K", 17000}, 
-    {"       18K", 18000}, 
-    {"       19K", 19000}, 
-    {"       20K", 20000}};
+    {"        20", 20.0f},
+    {"        21", 21.0f},
+    {"        22", 22.0f},
+    {"        23", 23.0f},
+    {"        24", 24.0f},
+    {"        25", 25.0f},
+    {"        26", 26.0f},
+    {"        27", 27.0f},
+    {"        28", 28.0f},
+    {"        29", 29.0f},
+    {"        30", 30.0f},
+    {"        31", 31.0f},
+    {"        32", 32.0f},
+    {"        33", 33.0f},
+    {"        34", 34.0f},
+    {"        35", 35.0f},
+    {"        36", 36.0f},
+    {"        37", 37.0f},
+    {"        38", 38.0f},
+    {"        39", 39.0f},
+    {"        40", 40.0f},
+    {"        42", 42.0f},
+    {"        44", 44.0f},
+    {"        46", 46.0f},
+    {"        48", 48.0f},
+    {"        50", 50.0f},
+    {"        52", 52.0f},
+    {"        54", 54.0f},
+    {"        56", 56.0f},
+    {"        58", 58.0f},
+    {"        60", 60.0f},
+    {"        62", 62.0f},
+    {"        64", 64.0f},
+    {"        66", 66.0f},
+    {"        68", 68.0f},
+    {"        70", 70.0f},
+    {"        72", 72.0f},
+    {"        74", 74.0f},
+    {"        76", 76.0f},
+    {"        78", 78.0f},
+    {"        80", 80.0f},
+    {"        82", 82.0f},
+    {"        84", 84.0f},
+    {"        86", 86.0f},
+    {"        88", 88.0f},
+    {"        90", 90.0f},
+    {"        92", 92.0f},
+    {"        94", 94.0f},
+    {"        96", 96.0f},
+    {"        98", 98.0f},
+    {"       100", 100.0f},
+    {"       105", 105.0f},
+    {"       110", 110.0f},
+    {"       115", 115.0f},
+    {"       120", 120.0f},
+    {"       125", 125.0f},
+    {"       130", 130.0f},
+    {"       135", 135.0f},
+    {"       140", 140.0f},
+    {"       145", 145.0f},
+    {"       150", 150.0f},
+    {"       155", 155.0f},
+    {"       160", 160.0f},
+    {"       165", 165.0f},
+    {"       170", 170.0f},
+    {"       175", 175.0f},
+    {"       180", 180.0f},
+    {"       185", 185.0f},
+    {"       190", 190.0f},
+    {"       195", 195.0f},
+    {"       200", 200.0f},
+    {"       210", 210.0f},
+    {"       220", 220.0f},
+    {"       230", 230.0f},
+    {"       240", 240.0f},
+    {"       250", 250.0f},
+    {"       260", 260.0f},
+    {"       270", 270.0f},
+    {"       280", 280.0f},
+    {"       290", 290.0f},
+    {"       300", 300.0f},
+    {"       310", 310.0f},
+    {"       320", 320.0f},
+    {"       330", 330.0f},
+    {"       340", 340.0f},
+    {"       350", 350.0f},
+    {"       360", 360.0f},
+    {"       370", 370.0f},
+    {"       380", 380.0f},
+    {"       390", 390.0f},
+    {"       400", 400.0f},
+    {"       420", 420.0f},
+    {"       440", 440.0f},
+    {"       460", 460.0f},
+    {"       480", 480.0f},
+    {"       500", 500.0f},
+    {"       520", 520.0f},
+    {"       540", 540.0f},
+    {"       560", 560.0f},
+    {"       580", 580.0f},
+    {"       600", 600.0f},
+    {"       620", 620.0f},
+    {"       640", 640.0f},
+    {"       660", 660.0f},
+    {"       680", 680.0f},
+    {"       700", 700.0f},
+    {"       720", 720.0f},
+    {"       740", 740.0f},
+    {"       760", 760.0f},
+    {"       780", 780.0f},
+    {"       800", 800.0f},
+    {"       820", 820.0f},
+    {"       840", 840.0f},
+    {"       860", 860.0f},
+    {"       880", 880.0f},
+    {"       900", 900.0f},
+    {"       920", 920.0f},
+    {"       940", 940.0f},
+    {"       960", 960.0f},
+    {"       980", 980.0f},
+    {"     1.00K", 1000.0f},
+    {"     1.05K", 1050.0f},
+    {"     1.10K", 1100.0f},
+    {"     1.15K", 1150.0f},
+    {"     1.20K", 1200.0f},
+    {"     1.25K", 1250.0f},
+    {"     1.30K", 1300.0f},
+    {"     1.35K", 1350.0f},
+    {"     1.40K", 1400.0f},
+    {"     1.45K", 1450.0f},
+    {"     1.50K", 1500.0f},
+    {"     1.55K", 1550.0f},
+    {"     1.60K", 1600.0f},
+    {"     1.65K", 1650.0f},
+    {"     1.70K", 1700.0f},
+    {"     1.75K", 1750.0f},
+    {"     1.80K", 1800.0f},
+    {"     1.85K", 1850.0f},
+    {"     1.90K", 1900.0f},
+    {"     1.95K", 1950.0f},
+    {"      2.0K", 2000.0f},
+    {"      2.1K", 2100.0f},
+    {"      2.2K", 2200.0f},
+    {"      2.3K", 2300.0f},
+    {"      2.4K", 2400.0f},
+    {"      2.5K", 2500.0f},
+    {"      2.6K", 2600.0f},
+    {"      2.7K", 2700.0f},
+    {"      2.8K", 2800.0f},
+    {"      2.9K", 2900.0f},
+    {"      3.0K", 3000.0f},
+    {"      3.1K", 3100.0f},
+    {"      3.2K", 3200.0f},
+    {"      3.3K", 3300.0f},
+    {"      3.4K", 3400.0f},
+    {"      3.5K", 3500.0f},
+    {"      3.6K", 3600.0f},
+    {"      3.7K", 3700.0f},
+    {"      3.8K", 3800.0f},
+    {"      3.9K", 3900.0f},
+    {"      4.0K", 4000.0f},
+    {"      4.2K", 4200.0f},
+    {"      4.4K", 4400.0f},
+    {"      4.6K", 4600.0f},
+    {"      4.8K", 4800.0f},
+    {"      5.0K", 5000.0f},
+    {"      5.2K", 5200.0f},
+    {"      5.4K", 5400.0f},
+    {"      5.6K", 5600.0f},
+    {"      5.8K", 5800.0f},
+    {"      6.0K", 6000.0f},
+    {"      6.2K", 6200.0f},
+    {"      6.4K", 6400.0f},
+    {"      6.6K", 6600.0f},
+    {"      6.8K", 6800.0f},
+    {"      7.0K", 7000.0f},
+    {"      7.2K", 7200.0f},
+    {"      7.4K", 7400.0f},
+    {"      7.6K", 7600.0f},
+    {"      7.8K", 7800.0f},
+    {"      8.0K", 8000.0f},
+    {"      8.2K", 8200.0f},
+    {"      8.4K", 8400.0f},
+    {"      8.6K", 8600.0f},
+    {"      8.8K", 8800.0f},
+    {"      9.0K", 9000.0f},
+    {"      9.2K", 9200.0f},
+    {"      9.4K", 9400.0f},
+    {"      9.6K", 9600.0f},
+    {"      9.8K", 9800.0f},
+    {"     10.0K", 10000.0f},
+    {"     10.5K", 10500.0f},
+    {"     11.0K", 11000.0f},
+    {"     11.5K", 11500.0f},
+    {"     12.0K", 12000.0f},
+    {"     12.5K", 12500.0f},
+    {"     13.0K", 13000.0f},
+    {"     13.5K", 13500.0f},
+    {"     14.0K", 14000.0f},
+    {"     14.5K", 14500.0f},
+    {"     15.0K", 15000.0f},
+    {"     15.5K", 15500.0f},
+    {"     16.0K", 16000.0f},
+    {"     16.5K", 16500.0f},
+    {"     17.0K", 17000.0f},
+    {"     17.5K", 17500.0f},
+    {"     18.0K", 18000.0f},
+    {"     18.5K", 18500.0f},
+    {"     19.0K", 19000.0f},
+    {"     19.5K", 19500.0f},
+    {"     20.0K", 20000.0f}};
 
 struct PhaserRateData {
     char nameLongR[11];
@@ -3774,32 +4905,92 @@ struct PhaserRateData {
 };
 
 const struct PhaserRateData kPhaserRateDataLibrary[] = {
-    {"       0.1", 0.10f}, 
-    {"       0.2", 0.20f}, 
-    {"       0.3", 0.30f}, 
-    {"       0.4", 0.40f}, 
-    {"       0.5", 0.50f}, 
-    {"       0.6", 0.60f}, 
-    {"       0.7", 0.70f}, 
-    {"       0.8", 0.80f}, 
-    {"       0.9", 0.90f}, 
-    {"       1.0", 1.00f}, 
-    {"       1.5", 1.50f}, 
-    {"       2.0", 2.00f}, 
-    {"       2.5", 2.50f}, 
-    {"       3.0", 3.00f}, 
-    {"       3.5", 3.50f}, 
-    {"       4.0", 4.00f}, 
-    {"       4.5", 4.50f}, 
-    {"       5.0", 5.00f}, 
-    {"       5.5", 5.50f}, 
-    {"       6.0", 6.00f}, 
-    {"       6.5", 6.50f}, 
-    {"       7.0", 7.00f}, 
-    {"       7.5", 7.50f}, 
-    {"       8.0", 8.00f}, 
-    {"       8.5", 8.50f}, 
-    {"       9.0", 9.00f}};
+    {"      0.10", 0.1f},
+    {"      0.11", 0.11f},
+    {"      0.12", 0.12f},
+    {"      0.13", 0.13f},
+    {"      0.14", 0.14f},
+    {"      0.15", 0.15f},
+    {"      0.16", 0.16f},
+    {"      0.17", 0.17f},
+    {"      0.18", 0.18f},
+    {"      0.19", 0.19f},
+    {"      0.20", 0.2f},
+    {"      0.22", 0.22f},
+    {"      0.24", 0.24f},
+    {"      0.26", 0.26f},
+    {"      0.28", 0.28f},
+    {"      0.30", 0.3f},
+    {"      0.32", 0.32f},
+    {"      0.34", 0.34f},
+    {"      0.36", 0.36f},
+    {"      0.38", 0.38f},
+    {"      0.40", 0.4f},
+    {"      0.42", 0.42f},
+    {"      0.44", 0.44f},
+    {"      0.46", 0.46f},
+    {"      0.48", 0.48f},
+    {"      0.50", 0.5f},
+    {"      0.55", 0.55f},
+    {"      0.60", 0.6f},
+    {"      0.65", 0.65f},
+    {"      0.70", 0.7f},
+    {"      0.75", 0.75f},
+    {"      0.80", 0.8f},
+    {"      0.85", 0.85f},
+    {"      0.90", 0.9f},
+    {"      0.95", 0.95f},
+    {"       1.0", 1.0f},
+    {"       1.1", 1.1f},
+    {"       1.2", 1.2f},
+    {"       1.3", 1.3f},
+    {"       1.4", 1.4f},
+    {"       1.5", 1.5f},
+    {"       1.6", 1.6f},
+    {"       1.7", 1.7f},
+    {"       1.8", 1.8f},
+    {"       1.9", 1.9f},
+    {"       2.0", 2.0f},
+    {"       2.1", 2.1f},
+    {"       2.2", 2.2f},
+    {"       2.3", 2.3f},
+    {"       2.4", 2.4f},
+    {"       2.5", 2.5f},
+    {"       2.6", 2.6f},
+    {"       2.7", 2.7f},
+    {"       2.8", 2.8f},
+    {"       2.9", 2.9f},
+    {"       3.0", 3.0f},
+    {"       3.2", 3.2f},
+    {"       3.4", 3.4f},
+    {"       3.6", 3.6f},
+    {"       3.8", 3.8f},
+    {"       4.0", 4.0f},
+    {"       4.2", 4.2f},
+    {"       4.4", 4.4f},
+    {"       4.6", 4.6f},
+    {"       4.8", 4.8f},
+    {"       5.0", 5.0f},
+    {"       5.2", 5.2f},
+    {"       5.4", 5.4f},
+    {"       5.6", 5.6f},
+    {"       5.8", 5.8f},
+    {"       6.0", 6.0f},
+    {"       6.2", 6.2f},
+    {"       6.4", 6.4f},
+    {"       6.6", 6.6f},
+    {"       6.8", 6.8f},
+    {"       7.0", 7.0f},
+    {"       7.2", 7.2f},
+    {"       7.4", 7.4f},
+    {"       7.6", 7.6f},
+    {"       7.8", 7.8f},
+    {"       8.0", 8.0f},
+    {"       8.2", 8.2f},
+    {"       8.4", 8.4f},
+    {"       8.6", 8.6f},
+    {"       8.8", 8.8f},
+    {"       9.0", 9.0f}};
 
 struct Phaser {
     // --- State & Menu Parameters ---
@@ -3846,7 +5037,7 @@ struct Phaser {
         bEndFreq = kInitialPhaserEndFreq;
         cRate = kInitialPhaserRate;
         dFeedback = kInitialPhaserFeedback;
-        eDry = kInitialPhaserDry;
+        eDry = kInitialEffectReverb;                   // E = REVERB send (was DRY)
         fWet = kInitialPhaserWet;
 
         // Fetch numerical data from libraries
@@ -3900,10 +5091,10 @@ const uint8_t kMinCompressorRate                    = 0;
 const uint8_t kMaxCompressorRate                    = 29;
 
 const uint8_t kMinCompressorAttackTime              = 0;
-const uint8_t kMaxCompressorAttackTime              = 18;
+const uint8_t kMaxCompressorAttackTime              = 70;
 
 const uint8_t kMinCompressorReleaseTime             = 0;
-const uint8_t kMaxCompressorReleaseTime             = 18;
+const uint8_t kMaxCompressorReleaseTime             = 70;
 
 const uint8_t kMinCompressorDry                     = 0;
 const uint8_t kMaxCompressorDry                     = 100;
@@ -3915,7 +5106,7 @@ const bool kInitialCompressorActive                 = false;
 const uint8_t kInitialCompressorThreshold           = 18;
 const uint8_t kInitialCompressorRate                = 3;
 const uint8_t kInitialCompressorAttackTime          = 0;
-const uint8_t kInitialCompressorReleaseTime         = 9;
+const uint8_t kInitialCompressorReleaseTime         = 35;
 const uint8_t kInitialCompressorDry                 = 0;
 const uint8_t kInitialCompressorWet                 = 100;
 
@@ -3994,25 +5185,77 @@ struct CompressorAttackTimeData {
 };
 
 const struct CompressorAttackTimeData kCompressorAttackTimeDataLibrary[] = {
-    {"        01", 0.001f}, 
-    {"        02", 0.002f}, 
-    {"        03", 0.003f}, 
-    {"        04", 0.004f}, 
-    {"        05", 0.005f}, 
-    {"        06", 0.006f}, 
-    {"        07", 0.007f}, 
-    {"        08", 0.008f}, 
-    {"        09", 0.009f}, 
-    {"        10", 0.010f}, 
-    {"        20", 0.020f}, 
-    {"        30", 0.030f}, 
-    {"        40", 0.040f}, 
-    {"        50", 0.050f}, 
-    {"        60", 0.060f}, 
-    {"        70", 0.070f}, 
-    {"        80", 0.080f}, 
-    {"        90", 0.090f}, 
-    {"       100", 0.100f}};
+    {"       1.0", 0.001f},
+    {"       1.1", 0.0011f},
+    {"       1.2", 0.0012f},
+    {"       1.3", 0.0013f},
+    {"       1.4", 0.0014f},
+    {"       1.5", 0.0015f},
+    {"       1.6", 0.0016f},
+    {"       1.7", 0.0017f},
+    {"       1.8", 0.0018f},
+    {"       1.9", 0.0019f},
+    {"       2.0", 0.002f},
+    {"       2.2", 0.0022f},
+    {"       2.4", 0.0024f},
+    {"       2.6", 0.0026f},
+    {"       2.8", 0.0028f},
+    {"       3.0", 0.003f},
+    {"       3.2", 0.0032f},
+    {"       3.4", 0.0034f},
+    {"       3.6", 0.0036f},
+    {"       3.8", 0.0038f},
+    {"       4.0", 0.004f},
+    {"       4.2", 0.0042f},
+    {"       4.4", 0.0044f},
+    {"       4.6", 0.0046f},
+    {"       4.8", 0.0048f},
+    {"       5.0", 0.005f},
+    {"       5.5", 0.0055f},
+    {"       6.0", 0.006f},
+    {"       6.5", 0.0065f},
+    {"       7.0", 0.007f},
+    {"       7.5", 0.0075f},
+    {"       8.0", 0.008f},
+    {"       8.5", 0.0085f},
+    {"       9.0", 0.009f},
+    {"       9.5", 0.0095f},
+    {"        10", 0.01f},
+    {"        11", 0.011f},
+    {"        12", 0.012f},
+    {"        13", 0.013f},
+    {"        14", 0.014f},
+    {"        15", 0.015f},
+    {"        16", 0.016f},
+    {"        17", 0.017f},
+    {"        18", 0.018f},
+    {"        19", 0.019f},
+    {"        20", 0.02f},
+    {"        22", 0.022f},
+    {"        24", 0.024f},
+    {"        26", 0.026f},
+    {"        28", 0.028f},
+    {"        30", 0.03f},
+    {"        32", 0.032f},
+    {"        34", 0.034f},
+    {"        36", 0.036f},
+    {"        38", 0.038f},
+    {"        40", 0.04f},
+    {"        42", 0.042f},
+    {"        44", 0.044f},
+    {"        46", 0.046f},
+    {"        48", 0.048f},
+    {"        50", 0.05f},
+    {"        55", 0.055f},
+    {"        60", 0.06f},
+    {"        65", 0.065f},
+    {"        70", 0.07f},
+    {"        75", 0.075f},
+    {"        80", 0.08f},
+    {"        85", 0.085f},
+    {"        90", 0.09f},
+    {"        95", 0.095f},
+    {"       100", 0.1f}};
 
 struct CompressorReleaseTimeData {
     char nameLongR[11];
@@ -4020,25 +5263,77 @@ struct CompressorReleaseTimeData {
 };
 
 const struct CompressorReleaseTimeData kCompressorReleaseTimeDataLibrary[] = {
-    {"        10", 0.010f}, 
-    {"        20", 0.020f}, 
-    {"        30", 0.030f}, 
-    {"        40", 0.040f}, 
-    {"        50", 0.050f}, 
-    {"        60", 0.060f}, 
-    {"        70", 0.070f}, 
-    {"        80", 0.080f}, 
-    {"        90", 0.090f}, 
-    {"       100", 0.100f}, 
-    {"       200", 0.200f}, 
-    {"       300", 0.300f}, 
-    {"       400", 0.400f}, 
-    {"       500", 0.500f}, 
-    {"       600", 0.600f}, 
-    {"       700", 0.700f}, 
-    {"       800", 0.800f}, 
-    {"       900", 0.900f}, 
-    {"        1K", 1.000f}};
+    {"        10", 0.01f},
+    {"        11", 0.011f},
+    {"        12", 0.012f},
+    {"        13", 0.013f},
+    {"        14", 0.014f},
+    {"        15", 0.015f},
+    {"        16", 0.016f},
+    {"        17", 0.017f},
+    {"        18", 0.018f},
+    {"        19", 0.019f},
+    {"        20", 0.02f},
+    {"        22", 0.022f},
+    {"        24", 0.024f},
+    {"        26", 0.026f},
+    {"        28", 0.028f},
+    {"        30", 0.03f},
+    {"        32", 0.032f},
+    {"        34", 0.034f},
+    {"        36", 0.036f},
+    {"        38", 0.038f},
+    {"        40", 0.04f},
+    {"        42", 0.042f},
+    {"        44", 0.044f},
+    {"        46", 0.046f},
+    {"        48", 0.048f},
+    {"        50", 0.05f},
+    {"        55", 0.055f},
+    {"        60", 0.06f},
+    {"        65", 0.065f},
+    {"        70", 0.07f},
+    {"        75", 0.075f},
+    {"        80", 0.08f},
+    {"        85", 0.085f},
+    {"        90", 0.09f},
+    {"        95", 0.095f},
+    {"       100", 0.1f},
+    {"       110", 0.11f},
+    {"       120", 0.12f},
+    {"       130", 0.13f},
+    {"       140", 0.14f},
+    {"       150", 0.15f},
+    {"       160", 0.16f},
+    {"       170", 0.17f},
+    {"       180", 0.18f},
+    {"       190", 0.19f},
+    {"       200", 0.2f},
+    {"       220", 0.22f},
+    {"       240", 0.24f},
+    {"       260", 0.26f},
+    {"       280", 0.28f},
+    {"       300", 0.3f},
+    {"       320", 0.32f},
+    {"       340", 0.34f},
+    {"       360", 0.36f},
+    {"       380", 0.38f},
+    {"       400", 0.4f},
+    {"       420", 0.42f},
+    {"       440", 0.44f},
+    {"       460", 0.46f},
+    {"       480", 0.48f},
+    {"       500", 0.5f},
+    {"       550", 0.55f},
+    {"       600", 0.6f},
+    {"       650", 0.65f},
+    {"       700", 0.7f},
+    {"       750", 0.75f},
+    {"       800", 0.8f},
+    {"       850", 0.85f},
+    {"       900", 0.9f},
+    {"       950", 0.95f},
+    {"      1000", 1.0f}};
 
 struct Compressor {
     bool active;
@@ -4071,7 +5366,7 @@ struct Compressor {
         bRate = kInitialCompressorRate;
         cAttackTime = kInitialCompressorAttackTime;
         dReleaseTime = kInitialCompressorReleaseTime;
-        eDry = kInitialCompressorDry;
+        eDry = kInitialEffectReverb;                   // E = REVERB send (was DRY)
         fWet = kInitialCompressorWet;
 
         threshold = kCompressorThresholdDataLibrary[kInitialCompressorThreshold].data;
@@ -4103,10 +5398,10 @@ const uint8_t kMinExpanderRate                      = 0;
 const uint8_t kMaxExpanderRate                      = 29;
 
 const uint8_t kMinExpanderAttackTime                = 0;
-const uint8_t kMaxExpanderAttackTime                = 18;
+const uint8_t kMaxExpanderAttackTime                = 70;
 
 const uint8_t kMinExpanderReleaseTime               = 0;
-const uint8_t kMaxExpanderReleaseTime               = 18;
+const uint8_t kMaxExpanderReleaseTime               = 70;
 
 const uint8_t kMinExpanderDry                       = 0;
 const uint8_t kMaxExpanderDry                       = 100;
@@ -4118,7 +5413,7 @@ const bool kInitialExpanderActive                   = false;
 const uint8_t kInitialExpanderThreshold             = 12;
 const uint8_t kInitialExpanderRate                  = 3;
 const uint8_t kInitialExpanderAttackTime            = 0;
-const uint8_t kInitialExpanderReleaseTime           = 13;
+const uint8_t kInitialExpanderReleaseTime           = 60;
 const uint8_t kInitialExpanderDry                   = 0;
 const uint8_t kInitialExpanderWet                   = 100;
 
@@ -4197,25 +5492,77 @@ struct ExpanderAttackTimeData {
 };
 
 const struct ExpanderAttackTimeData kExpanderAttackTimeDataLibrary[] = {
-    {"        01", 0.001f}, 
-    {"        02", 0.002f}, 
-    {"        03", 0.003f}, 
-    {"        04", 0.004f}, 
-    {"        05", 0.005f}, 
-    {"        06", 0.006f}, 
-    {"        07", 0.007f}, 
-    {"        08", 0.008f}, 
-    {"        09", 0.009f}, 
-    {"        10", 0.010f}, 
-    {"        20", 0.020f}, 
-    {"        30", 0.030f}, 
-    {"        40", 0.040f}, 
-    {"        50", 0.050f}, 
-    {"        60", 0.060f}, 
-    {"        70", 0.070f}, 
-    {"        80", 0.080f}, 
-    {"        90", 0.090f}, 
-    {"       100", 0.100f}};
+    {"       1.0", 0.001f},
+    {"       1.1", 0.0011f},
+    {"       1.2", 0.0012f},
+    {"       1.3", 0.0013f},
+    {"       1.4", 0.0014f},
+    {"       1.5", 0.0015f},
+    {"       1.6", 0.0016f},
+    {"       1.7", 0.0017f},
+    {"       1.8", 0.0018f},
+    {"       1.9", 0.0019f},
+    {"       2.0", 0.002f},
+    {"       2.2", 0.0022f},
+    {"       2.4", 0.0024f},
+    {"       2.6", 0.0026f},
+    {"       2.8", 0.0028f},
+    {"       3.0", 0.003f},
+    {"       3.2", 0.0032f},
+    {"       3.4", 0.0034f},
+    {"       3.6", 0.0036f},
+    {"       3.8", 0.0038f},
+    {"       4.0", 0.004f},
+    {"       4.2", 0.0042f},
+    {"       4.4", 0.0044f},
+    {"       4.6", 0.0046f},
+    {"       4.8", 0.0048f},
+    {"       5.0", 0.005f},
+    {"       5.5", 0.0055f},
+    {"       6.0", 0.006f},
+    {"       6.5", 0.0065f},
+    {"       7.0", 0.007f},
+    {"       7.5", 0.0075f},
+    {"       8.0", 0.008f},
+    {"       8.5", 0.0085f},
+    {"       9.0", 0.009f},
+    {"       9.5", 0.0095f},
+    {"        10", 0.01f},
+    {"        11", 0.011f},
+    {"        12", 0.012f},
+    {"        13", 0.013f},
+    {"        14", 0.014f},
+    {"        15", 0.015f},
+    {"        16", 0.016f},
+    {"        17", 0.017f},
+    {"        18", 0.018f},
+    {"        19", 0.019f},
+    {"        20", 0.02f},
+    {"        22", 0.022f},
+    {"        24", 0.024f},
+    {"        26", 0.026f},
+    {"        28", 0.028f},
+    {"        30", 0.03f},
+    {"        32", 0.032f},
+    {"        34", 0.034f},
+    {"        36", 0.036f},
+    {"        38", 0.038f},
+    {"        40", 0.04f},
+    {"        42", 0.042f},
+    {"        44", 0.044f},
+    {"        46", 0.046f},
+    {"        48", 0.048f},
+    {"        50", 0.05f},
+    {"        55", 0.055f},
+    {"        60", 0.06f},
+    {"        65", 0.065f},
+    {"        70", 0.07f},
+    {"        75", 0.075f},
+    {"        80", 0.08f},
+    {"        85", 0.085f},
+    {"        90", 0.09f},
+    {"        95", 0.095f},
+    {"       100", 0.1f}};
 
 struct ExpanderReleaseTimeData {
     char nameLongR[11];
@@ -4223,25 +5570,77 @@ struct ExpanderReleaseTimeData {
 };
 
 const struct ExpanderReleaseTimeData kExpanderReleaseTimeDataLibrary[] = {
-    {"        10", 0.010f}, 
-    {"        20", 0.020f}, 
-    {"        30", 0.030f}, 
-    {"        40", 0.040f}, 
-    {"        50", 0.050f}, 
-    {"        60", 0.060f}, 
-    {"        70", 0.070f}, 
-    {"        80", 0.080f}, 
-    {"        90", 0.090f}, 
-    {"       100", 0.100f}, 
-    {"       200", 0.200f}, 
-    {"       300", 0.300f}, 
-    {"       400", 0.400f}, 
-    {"       500", 0.500f}, 
-    {"       600", 0.600f}, 
-    {"       700", 0.700f}, 
-    {"       800", 0.800f}, 
-    {"       900", 0.900f}, 
-    {"        1K", 1.000f}};
+    {"        10", 0.01f},
+    {"        11", 0.011f},
+    {"        12", 0.012f},
+    {"        13", 0.013f},
+    {"        14", 0.014f},
+    {"        15", 0.015f},
+    {"        16", 0.016f},
+    {"        17", 0.017f},
+    {"        18", 0.018f},
+    {"        19", 0.019f},
+    {"        20", 0.02f},
+    {"        22", 0.022f},
+    {"        24", 0.024f},
+    {"        26", 0.026f},
+    {"        28", 0.028f},
+    {"        30", 0.03f},
+    {"        32", 0.032f},
+    {"        34", 0.034f},
+    {"        36", 0.036f},
+    {"        38", 0.038f},
+    {"        40", 0.04f},
+    {"        42", 0.042f},
+    {"        44", 0.044f},
+    {"        46", 0.046f},
+    {"        48", 0.048f},
+    {"        50", 0.05f},
+    {"        55", 0.055f},
+    {"        60", 0.06f},
+    {"        65", 0.065f},
+    {"        70", 0.07f},
+    {"        75", 0.075f},
+    {"        80", 0.08f},
+    {"        85", 0.085f},
+    {"        90", 0.09f},
+    {"        95", 0.095f},
+    {"       100", 0.1f},
+    {"       110", 0.11f},
+    {"       120", 0.12f},
+    {"       130", 0.13f},
+    {"       140", 0.14f},
+    {"       150", 0.15f},
+    {"       160", 0.16f},
+    {"       170", 0.17f},
+    {"       180", 0.18f},
+    {"       190", 0.19f},
+    {"       200", 0.2f},
+    {"       220", 0.22f},
+    {"       240", 0.24f},
+    {"       260", 0.26f},
+    {"       280", 0.28f},
+    {"       300", 0.3f},
+    {"       320", 0.32f},
+    {"       340", 0.34f},
+    {"       360", 0.36f},
+    {"       380", 0.38f},
+    {"       400", 0.4f},
+    {"       420", 0.42f},
+    {"       440", 0.44f},
+    {"       460", 0.46f},
+    {"       480", 0.48f},
+    {"       500", 0.5f},
+    {"       550", 0.55f},
+    {"       600", 0.6f},
+    {"       650", 0.65f},
+    {"       700", 0.7f},
+    {"       750", 0.75f},
+    {"       800", 0.8f},
+    {"       850", 0.85f},
+    {"       900", 0.9f},
+    {"       950", 0.95f},
+    {"      1000", 1.0f}};
 
 struct Expander {
     bool active;
@@ -4274,7 +5673,7 @@ struct Expander {
         bRate = kInitialExpanderRate;
         cAttackTime = kInitialExpanderAttackTime;
         dReleaseTime = kInitialExpanderReleaseTime;
-        eDry = kInitialExpanderDry;
+        eDry = kInitialEffectReverb;                   // E = REVERB send (was DRY)
         fWet = kInitialExpanderWet;
 
         threshold = kExpanderThresholdDataLibrary[kInitialExpanderThreshold].data;
@@ -4306,7 +5705,7 @@ const uint8_t kMinOverdriveThreshold                = 0;
 const uint8_t kMaxOverdriveThreshold                = 24;
 
 const uint8_t kMinOverdriveTone                     = 0;
-const uint8_t kMaxOverdriveTone                     = 46;
+const uint8_t kMaxOverdriveTone                     = 210;
 
 const uint8_t kMinOverdriveDriveColor               = 0;
 const uint8_t kMaxOverdriveDriveColor               = 100;
@@ -4320,7 +5719,7 @@ const uint8_t kMaxOverdriveWet                      = 100;
 const bool kInitialOverdriveActive                  = false;
 const uint8_t kInitialOverdriveGain                 = 15;
 const uint8_t kInitialOverdriveThreshold            = 18;
-const uint8_t kInitialOverdriveTone                 = 31;
+const uint8_t kInitialOverdriveTone                 = 165;
 const uint8_t kInitialOverdriveDriveColor           = 20;
 const uint8_t kInitialOverdriveDry                  = 25;
 const uint8_t kInitialOverdriveWet                  = 75;
@@ -4395,53 +5794,217 @@ struct OverdriveToneData {
 };
 
 const struct OverdriveToneData kOverdriveToneDataLibrary[] = {
-    {"        10", 10.0f}, 
-    {"        20", 20.0f}, 
-    {"        30", 30.0f}, 
-    {"        40", 40.0f}, 
-    {"        50", 50.0f}, 
-    {"        60", 60.0f}, 
-    {"        70", 70.0f}, 
-    {"        80", 80.0f}, 
-    {"        90", 90.0f}, 
-    {"       100", 100.0f}, 
-    {"       150", 150.0f}, 
-    {"       200", 200.0f}, 
-    {"       250", 250.0f}, 
-    {"       300", 300.0f}, 
-    {"       350", 350.0f}, 
-    {"       400", 400.0f}, 
-    {"       450", 450.0f}, 
-    {"       500", 500.0f}, 
-    {"       550", 550.0f}, 
-    {"       600", 600.0f}, 
-    {"       650", 650.0f}, 
-    {"       700", 700.0f}, 
-    {"       750", 750.0f}, 
-    {"       800", 800.0f}, 
-    {"       850", 850.0f}, 
-    {"       900", 900.0f}, 
-    {"       950", 950.0f}, 
-    {"        1K", 1000.0f}, 
-    {"        2K", 2000.0f}, 
-    {"        3K", 3000.0f}, 
-    {"        4K", 4000.0f}, 
-    {"        5K", 5000.0f}, 
-    {"        6K", 6000.0f}, 
-    {"        7K", 7000.0f}, 
-    {"        8K", 8000.0f}, 
-    {"        9K", 9000.0f}, 
-    {"       10K", 10000.0f}, 
-    {"       11K", 11000.0f}, 
-    {"       12K", 12000.0f}, 
-    {"       13K", 13000.0f}, 
-    {"       14K", 14000.0f}, 
-    {"       15K", 15000.0f}, 
-    {"       16K", 16000.0f}, 
-    {"       17K", 17000.0f}, 
-    {"       18K", 18000.0f}, 
-    {"       19K", 19000.0f}, 
-    {"       20K", 20000.0f}};
+    {"        20", 20.0f},
+    {"        21", 21.0f},
+    {"        22", 22.0f},
+    {"        23", 23.0f},
+    {"        24", 24.0f},
+    {"        25", 25.0f},
+    {"        26", 26.0f},
+    {"        27", 27.0f},
+    {"        28", 28.0f},
+    {"        29", 29.0f},
+    {"        30", 30.0f},
+    {"        31", 31.0f},
+    {"        32", 32.0f},
+    {"        33", 33.0f},
+    {"        34", 34.0f},
+    {"        35", 35.0f},
+    {"        36", 36.0f},
+    {"        37", 37.0f},
+    {"        38", 38.0f},
+    {"        39", 39.0f},
+    {"        40", 40.0f},
+    {"        42", 42.0f},
+    {"        44", 44.0f},
+    {"        46", 46.0f},
+    {"        48", 48.0f},
+    {"        50", 50.0f},
+    {"        52", 52.0f},
+    {"        54", 54.0f},
+    {"        56", 56.0f},
+    {"        58", 58.0f},
+    {"        60", 60.0f},
+    {"        62", 62.0f},
+    {"        64", 64.0f},
+    {"        66", 66.0f},
+    {"        68", 68.0f},
+    {"        70", 70.0f},
+    {"        72", 72.0f},
+    {"        74", 74.0f},
+    {"        76", 76.0f},
+    {"        78", 78.0f},
+    {"        80", 80.0f},
+    {"        82", 82.0f},
+    {"        84", 84.0f},
+    {"        86", 86.0f},
+    {"        88", 88.0f},
+    {"        90", 90.0f},
+    {"        92", 92.0f},
+    {"        94", 94.0f},
+    {"        96", 96.0f},
+    {"        98", 98.0f},
+    {"       100", 100.0f},
+    {"       105", 105.0f},
+    {"       110", 110.0f},
+    {"       115", 115.0f},
+    {"       120", 120.0f},
+    {"       125", 125.0f},
+    {"       130", 130.0f},
+    {"       135", 135.0f},
+    {"       140", 140.0f},
+    {"       145", 145.0f},
+    {"       150", 150.0f},
+    {"       155", 155.0f},
+    {"       160", 160.0f},
+    {"       165", 165.0f},
+    {"       170", 170.0f},
+    {"       175", 175.0f},
+    {"       180", 180.0f},
+    {"       185", 185.0f},
+    {"       190", 190.0f},
+    {"       195", 195.0f},
+    {"       200", 200.0f},
+    {"       210", 210.0f},
+    {"       220", 220.0f},
+    {"       230", 230.0f},
+    {"       240", 240.0f},
+    {"       250", 250.0f},
+    {"       260", 260.0f},
+    {"       270", 270.0f},
+    {"       280", 280.0f},
+    {"       290", 290.0f},
+    {"       300", 300.0f},
+    {"       310", 310.0f},
+    {"       320", 320.0f},
+    {"       330", 330.0f},
+    {"       340", 340.0f},
+    {"       350", 350.0f},
+    {"       360", 360.0f},
+    {"       370", 370.0f},
+    {"       380", 380.0f},
+    {"       390", 390.0f},
+    {"       400", 400.0f},
+    {"       420", 420.0f},
+    {"       440", 440.0f},
+    {"       460", 460.0f},
+    {"       480", 480.0f},
+    {"       500", 500.0f},
+    {"       520", 520.0f},
+    {"       540", 540.0f},
+    {"       560", 560.0f},
+    {"       580", 580.0f},
+    {"       600", 600.0f},
+    {"       620", 620.0f},
+    {"       640", 640.0f},
+    {"       660", 660.0f},
+    {"       680", 680.0f},
+    {"       700", 700.0f},
+    {"       720", 720.0f},
+    {"       740", 740.0f},
+    {"       760", 760.0f},
+    {"       780", 780.0f},
+    {"       800", 800.0f},
+    {"       820", 820.0f},
+    {"       840", 840.0f},
+    {"       860", 860.0f},
+    {"       880", 880.0f},
+    {"       900", 900.0f},
+    {"       920", 920.0f},
+    {"       940", 940.0f},
+    {"       960", 960.0f},
+    {"       980", 980.0f},
+    {"     1.00K", 1000.0f},
+    {"     1.05K", 1050.0f},
+    {"     1.10K", 1100.0f},
+    {"     1.15K", 1150.0f},
+    {"     1.20K", 1200.0f},
+    {"     1.25K", 1250.0f},
+    {"     1.30K", 1300.0f},
+    {"     1.35K", 1350.0f},
+    {"     1.40K", 1400.0f},
+    {"     1.45K", 1450.0f},
+    {"     1.50K", 1500.0f},
+    {"     1.55K", 1550.0f},
+    {"     1.60K", 1600.0f},
+    {"     1.65K", 1650.0f},
+    {"     1.70K", 1700.0f},
+    {"     1.75K", 1750.0f},
+    {"     1.80K", 1800.0f},
+    {"     1.85K", 1850.0f},
+    {"     1.90K", 1900.0f},
+    {"     1.95K", 1950.0f},
+    {"      2.0K", 2000.0f},
+    {"      2.1K", 2100.0f},
+    {"      2.2K", 2200.0f},
+    {"      2.3K", 2300.0f},
+    {"      2.4K", 2400.0f},
+    {"      2.5K", 2500.0f},
+    {"      2.6K", 2600.0f},
+    {"      2.7K", 2700.0f},
+    {"      2.8K", 2800.0f},
+    {"      2.9K", 2900.0f},
+    {"      3.0K", 3000.0f},
+    {"      3.1K", 3100.0f},
+    {"      3.2K", 3200.0f},
+    {"      3.3K", 3300.0f},
+    {"      3.4K", 3400.0f},
+    {"      3.5K", 3500.0f},
+    {"      3.6K", 3600.0f},
+    {"      3.7K", 3700.0f},
+    {"      3.8K", 3800.0f},
+    {"      3.9K", 3900.0f},
+    {"      4.0K", 4000.0f},
+    {"      4.2K", 4200.0f},
+    {"      4.4K", 4400.0f},
+    {"      4.6K", 4600.0f},
+    {"      4.8K", 4800.0f},
+    {"      5.0K", 5000.0f},
+    {"      5.2K", 5200.0f},
+    {"      5.4K", 5400.0f},
+    {"      5.6K", 5600.0f},
+    {"      5.8K", 5800.0f},
+    {"      6.0K", 6000.0f},
+    {"      6.2K", 6200.0f},
+    {"      6.4K", 6400.0f},
+    {"      6.6K", 6600.0f},
+    {"      6.8K", 6800.0f},
+    {"      7.0K", 7000.0f},
+    {"      7.2K", 7200.0f},
+    {"      7.4K", 7400.0f},
+    {"      7.6K", 7600.0f},
+    {"      7.8K", 7800.0f},
+    {"      8.0K", 8000.0f},
+    {"      8.2K", 8200.0f},
+    {"      8.4K", 8400.0f},
+    {"      8.6K", 8600.0f},
+    {"      8.8K", 8800.0f},
+    {"      9.0K", 9000.0f},
+    {"      9.2K", 9200.0f},
+    {"      9.4K", 9400.0f},
+    {"      9.6K", 9600.0f},
+    {"      9.8K", 9800.0f},
+    {"     10.0K", 10000.0f},
+    {"     10.5K", 10500.0f},
+    {"     11.0K", 11000.0f},
+    {"     11.5K", 11500.0f},
+    {"     12.0K", 12000.0f},
+    {"     12.5K", 12500.0f},
+    {"     13.0K", 13000.0f},
+    {"     13.5K", 13500.0f},
+    {"     14.0K", 14000.0f},
+    {"     14.5K", 14500.0f},
+    {"     15.0K", 15000.0f},
+    {"     15.5K", 15500.0f},
+    {"     16.0K", 16000.0f},
+    {"     16.5K", 16500.0f},
+    {"     17.0K", 17000.0f},
+    {"     17.5K", 17500.0f},
+    {"     18.0K", 18000.0f},
+    {"     18.5K", 18500.0f},
+    {"     19.0K", 19000.0f},
+    {"     19.5K", 19500.0f},
+    {"     20.0K", 20000.0f}};
 
 struct Overdrive {
     // --- State & Menu Parameters ---
@@ -4491,7 +6054,7 @@ struct Overdrive {
         bThreshold = kInitialOverdriveThreshold;
         cTone = kInitialOverdriveTone;
         dDriveColor = kInitialOverdriveDriveColor;
-        eDry = kInitialOverdriveDry;
+        eDry = kInitialEffectReverb;                   // E = REVERB send (was DRY)
         fWet = kInitialOverdriveWet;
 
         update();
@@ -4548,7 +6111,7 @@ const uint8_t kMinDistortionThreshold               = 0;
 const uint8_t kMaxDistortionThreshold               = 24;
 
 const uint8_t kMinDistortionTone                    = 0;
-const uint8_t kMaxDistortionTone                    = 46;
+const uint8_t kMaxDistortionTone                    = 210;
 
 const uint8_t kMinDistortionAsym                   = 0;
 const uint8_t kMaxDistortionAsym                   = 100;
@@ -4562,7 +6125,7 @@ const uint8_t kMaxDistortionWet                     = 100;
 const bool kInitialDistortionActive                 = false;
 const uint8_t kInitialDistortionGain                = 15;
 const uint8_t kInitialDistortionThreshold           = 18;
-const uint8_t kInitialDistortionTone                = 31;
+const uint8_t kInitialDistortionTone                = 165;
 const uint8_t kInitialDistortionAsym                = 0;
 const uint8_t kInitialDistortionDry                 = 25;
 const uint8_t kInitialDistortionWet                 = 75;
@@ -4637,53 +6200,217 @@ struct DistortionToneData {
 };
 
 const struct DistortionToneData kDistortionToneDataLibrary[] = {
-    {"        10", 10.0f}, 
-    {"        20", 20.0f}, 
-    {"        30", 30.0f}, 
-    {"        40", 40.0f}, 
-    {"        50", 50.0f}, 
-    {"        60", 60.0f}, 
-    {"        70", 70.0f}, 
-    {"        80", 80.0f}, 
-    {"        90", 90.0f}, 
+    {"        20", 20.0f},
+    {"        21", 21.0f},
+    {"        22", 22.0f},
+    {"        23", 23.0f},
+    {"        24", 24.0f},
+    {"        25", 25.0f},
+    {"        26", 26.0f},
+    {"        27", 27.0f},
+    {"        28", 28.0f},
+    {"        29", 29.0f},
+    {"        30", 30.0f},
+    {"        31", 31.0f},
+    {"        32", 32.0f},
+    {"        33", 33.0f},
+    {"        34", 34.0f},
+    {"        35", 35.0f},
+    {"        36", 36.0f},
+    {"        37", 37.0f},
+    {"        38", 38.0f},
+    {"        39", 39.0f},
+    {"        40", 40.0f},
+    {"        42", 42.0f},
+    {"        44", 44.0f},
+    {"        46", 46.0f},
+    {"        48", 48.0f},
+    {"        50", 50.0f},
+    {"        52", 52.0f},
+    {"        54", 54.0f},
+    {"        56", 56.0f},
+    {"        58", 58.0f},
+    {"        60", 60.0f},
+    {"        62", 62.0f},
+    {"        64", 64.0f},
+    {"        66", 66.0f},
+    {"        68", 68.0f},
+    {"        70", 70.0f},
+    {"        72", 72.0f},
+    {"        74", 74.0f},
+    {"        76", 76.0f},
+    {"        78", 78.0f},
+    {"        80", 80.0f},
+    {"        82", 82.0f},
+    {"        84", 84.0f},
+    {"        86", 86.0f},
+    {"        88", 88.0f},
+    {"        90", 90.0f},
+    {"        92", 92.0f},
+    {"        94", 94.0f},
+    {"        96", 96.0f},
+    {"        98", 98.0f},
     {"       100", 100.0f},
-    {"       150", 150.0f}, 
-    {"       200", 200.0f}, 
-    {"       250", 250.0f}, 
-    {"       300", 300.0f}, 
-    {"       350", 350.0f}, 
-    {"       400", 400.0f}, 
-    {"       450", 450.0f}, 
-    {"       500", 500.0f}, 
-    {"       550", 550.0f}, 
-    {"       600", 600.0f}, 
-    {"       650", 650.0f}, 
-    {"       700", 700.0f}, 
-    {"       750", 750.0f}, 
-    {"       800", 800.0f}, 
-    {"       850", 850.0f}, 
-    {"       900", 900.0f}, 
-    {"       950", 950.0f}, 
-    {"        1K", 1000.0f},
-    {"        2K", 2000.0f}, 
-    {"        3K", 3000.0f}, 
-    {"        4K", 4000.0f}, 
-    {"        5K", 5000.0f}, 
-    {"        6K", 6000.0f}, 
-    {"        7K", 7000.0f}, 
-    {"        8K", 8000.0f}, 
-    {"        9K", 9000.0f}, 
-    {"       10K", 10000.0f}, 
-    {"       11K", 11000.0f}, 
-    {"       12K", 12000.0f}, 
-    {"       13K", 13000.0f}, 
-    {"       14K", 14000.0f}, 
-    {"       15K", 15000.0f}, 
-    {"       16K", 16000.0f}, 
-    {"       17K", 17000.0f}, 
-    {"       18K", 18000.0f},
-    {"       19K", 19000.0f}, 
-    {"       20K", 20000.0f}};
+    {"       105", 105.0f},
+    {"       110", 110.0f},
+    {"       115", 115.0f},
+    {"       120", 120.0f},
+    {"       125", 125.0f},
+    {"       130", 130.0f},
+    {"       135", 135.0f},
+    {"       140", 140.0f},
+    {"       145", 145.0f},
+    {"       150", 150.0f},
+    {"       155", 155.0f},
+    {"       160", 160.0f},
+    {"       165", 165.0f},
+    {"       170", 170.0f},
+    {"       175", 175.0f},
+    {"       180", 180.0f},
+    {"       185", 185.0f},
+    {"       190", 190.0f},
+    {"       195", 195.0f},
+    {"       200", 200.0f},
+    {"       210", 210.0f},
+    {"       220", 220.0f},
+    {"       230", 230.0f},
+    {"       240", 240.0f},
+    {"       250", 250.0f},
+    {"       260", 260.0f},
+    {"       270", 270.0f},
+    {"       280", 280.0f},
+    {"       290", 290.0f},
+    {"       300", 300.0f},
+    {"       310", 310.0f},
+    {"       320", 320.0f},
+    {"       330", 330.0f},
+    {"       340", 340.0f},
+    {"       350", 350.0f},
+    {"       360", 360.0f},
+    {"       370", 370.0f},
+    {"       380", 380.0f},
+    {"       390", 390.0f},
+    {"       400", 400.0f},
+    {"       420", 420.0f},
+    {"       440", 440.0f},
+    {"       460", 460.0f},
+    {"       480", 480.0f},
+    {"       500", 500.0f},
+    {"       520", 520.0f},
+    {"       540", 540.0f},
+    {"       560", 560.0f},
+    {"       580", 580.0f},
+    {"       600", 600.0f},
+    {"       620", 620.0f},
+    {"       640", 640.0f},
+    {"       660", 660.0f},
+    {"       680", 680.0f},
+    {"       700", 700.0f},
+    {"       720", 720.0f},
+    {"       740", 740.0f},
+    {"       760", 760.0f},
+    {"       780", 780.0f},
+    {"       800", 800.0f},
+    {"       820", 820.0f},
+    {"       840", 840.0f},
+    {"       860", 860.0f},
+    {"       880", 880.0f},
+    {"       900", 900.0f},
+    {"       920", 920.0f},
+    {"       940", 940.0f},
+    {"       960", 960.0f},
+    {"       980", 980.0f},
+    {"     1.00K", 1000.0f},
+    {"     1.05K", 1050.0f},
+    {"     1.10K", 1100.0f},
+    {"     1.15K", 1150.0f},
+    {"     1.20K", 1200.0f},
+    {"     1.25K", 1250.0f},
+    {"     1.30K", 1300.0f},
+    {"     1.35K", 1350.0f},
+    {"     1.40K", 1400.0f},
+    {"     1.45K", 1450.0f},
+    {"     1.50K", 1500.0f},
+    {"     1.55K", 1550.0f},
+    {"     1.60K", 1600.0f},
+    {"     1.65K", 1650.0f},
+    {"     1.70K", 1700.0f},
+    {"     1.75K", 1750.0f},
+    {"     1.80K", 1800.0f},
+    {"     1.85K", 1850.0f},
+    {"     1.90K", 1900.0f},
+    {"     1.95K", 1950.0f},
+    {"      2.0K", 2000.0f},
+    {"      2.1K", 2100.0f},
+    {"      2.2K", 2200.0f},
+    {"      2.3K", 2300.0f},
+    {"      2.4K", 2400.0f},
+    {"      2.5K", 2500.0f},
+    {"      2.6K", 2600.0f},
+    {"      2.7K", 2700.0f},
+    {"      2.8K", 2800.0f},
+    {"      2.9K", 2900.0f},
+    {"      3.0K", 3000.0f},
+    {"      3.1K", 3100.0f},
+    {"      3.2K", 3200.0f},
+    {"      3.3K", 3300.0f},
+    {"      3.4K", 3400.0f},
+    {"      3.5K", 3500.0f},
+    {"      3.6K", 3600.0f},
+    {"      3.7K", 3700.0f},
+    {"      3.8K", 3800.0f},
+    {"      3.9K", 3900.0f},
+    {"      4.0K", 4000.0f},
+    {"      4.2K", 4200.0f},
+    {"      4.4K", 4400.0f},
+    {"      4.6K", 4600.0f},
+    {"      4.8K", 4800.0f},
+    {"      5.0K", 5000.0f},
+    {"      5.2K", 5200.0f},
+    {"      5.4K", 5400.0f},
+    {"      5.6K", 5600.0f},
+    {"      5.8K", 5800.0f},
+    {"      6.0K", 6000.0f},
+    {"      6.2K", 6200.0f},
+    {"      6.4K", 6400.0f},
+    {"      6.6K", 6600.0f},
+    {"      6.8K", 6800.0f},
+    {"      7.0K", 7000.0f},
+    {"      7.2K", 7200.0f},
+    {"      7.4K", 7400.0f},
+    {"      7.6K", 7600.0f},
+    {"      7.8K", 7800.0f},
+    {"      8.0K", 8000.0f},
+    {"      8.2K", 8200.0f},
+    {"      8.4K", 8400.0f},
+    {"      8.6K", 8600.0f},
+    {"      8.8K", 8800.0f},
+    {"      9.0K", 9000.0f},
+    {"      9.2K", 9200.0f},
+    {"      9.4K", 9400.0f},
+    {"      9.6K", 9600.0f},
+    {"      9.8K", 9800.0f},
+    {"     10.0K", 10000.0f},
+    {"     10.5K", 10500.0f},
+    {"     11.0K", 11000.0f},
+    {"     11.5K", 11500.0f},
+    {"     12.0K", 12000.0f},
+    {"     12.5K", 12500.0f},
+    {"     13.0K", 13000.0f},
+    {"     13.5K", 13500.0f},
+    {"     14.0K", 14000.0f},
+    {"     14.5K", 14500.0f},
+    {"     15.0K", 15000.0f},
+    {"     15.5K", 15500.0f},
+    {"     16.0K", 16000.0f},
+    {"     16.5K", 16500.0f},
+    {"     17.0K", 17000.0f},
+    {"     17.5K", 17500.0f},
+    {"     18.0K", 18000.0f},
+    {"     18.5K", 18500.0f},
+    {"     19.0K", 19000.0f},
+    {"     19.5K", 19500.0f},
+    {"     20.0K", 20000.0f}};
 
 struct Distortion {
     // --- State & Menu Parameters ---
@@ -4735,7 +6462,7 @@ struct Distortion {
         bThreshold = kInitialDistortionThreshold;
         cTone = kInitialDistortionTone;
         dAsym = kInitialDistortionAsym;
-        eDry = kInitialDistortionDry;
+        eDry = kInitialEffectReverb;                   // E = REVERB send (was DRY)
         fWet = kInitialDistortionWet;
 
         update();                                   // Map menu indices to real values
@@ -4956,7 +6683,7 @@ struct Bitcrusher {
         bSampleRate = kInitialBitcrusherSampleRate;
         cThreshold = kInitialBitcrusherThreshold;
         dSmooth = kInitialBitcrusherSmooth;
-        eDry = kInitialBitcrusherDry;
+        eDry = kInitialEffectReverb;                   // E = REVERB send (was DRY)
         fWet = kInitialBitcrusherWet;
 
         mode = BIT_FOLD;                   
@@ -4978,16 +6705,17 @@ struct Bitcrusher {
     void update() {
         sampleCounterMax = sampleRate;
 
-        // 1. Generate the Bit Mask
-        resModifier = 0;
+        // 1. Generate the Bit Mask (built locally and stored once: the audio interrupt reads it, a half-built 0 gave a
+        // full-scale DC block)
+        uint32_t m = 0;
         for (uint8_t i = 0; i < resolution; i++) {
-            resModifier <<= 1;
-            resModifier += 1;
+            m <<= 1;
+            m += 1;
         }
         for (uint8_t j = 0; j < (24 - resolution); j++) {
-            resModifier <<= 1;
+            m <<= 1;
         }
-        resModifier += 0xFF000000;
+        resModifier = m + 0xFF000000;
 
         // 2. Update Distortion Limits
         limitMultiplier = powf(10.0f, (float)threshold / 20.0f);
@@ -5055,10 +6783,10 @@ const char aHeader[kSubEffectLibrarySize][11]       = {"TIME      ", "TIME      
 const char bHeader[kSubEffectLibrarySize][11]       = {"LEVEL     ", "FEEDBACK  ", "FEEDBACK  ", "END       ", "RATE      ", "RATE      ", "THRESHOLD ", "THRESHOLD ", "SAMPLERATE"};
 const char cHeader[kSubEffectLibrarySize][11]       = {"FEEDBACK  ", "RATE      ", "RATE      ", "RATE      ", "ATTACK    ", "ATTACK    ", "TONE      ", "TONE      ", "THRESHOLD "};
 const char dHeader[kSubEffectLibrarySize][11]       = {"DAMPING   ", "DEPTH     ", "WIDTH     ", "FEEDBACK  ", "RELEASE   ", "RELEASE   ", "COLOR     ", "BIAS      ", "SMOOTH    "};
-const char eHeader[kSubEffectLibrarySize][11]       = {"DRY       ", "DRY       ", "DRY       ", "DRY       ", "DRY       ", "DRY       ", "DRY       ", "DRY       ", "DRY       "};
-const char fHeader[kSubEffectLibrarySize][11]       = {"WET       ", "WET       ", "WET       ", "WET       ", "WET       ", "WET       ", "WET       ", "WET       ", "WET       "};
+const char eHeader[kSubEffectLibrarySize][11]       = {"REVERB    ", "REVERB    ", "REVERB    ", "REVERB    ", "REVERB    ", "REVERB    ", "REVERB    ", "REVERB    ", "REVERB    "};
+const char fHeader[kSubEffectLibrarySize][11]       = {"MIX       ", "MIX       ", "MIX       ", "MIX       ", "MIX       ", "MIX       ", "MIX       ", "MIX       ", "MIX       "};
 
-const char aSign[kSubEffectLibrarySize][4]          = {"  %", " MS", " MS", " HZ", " DB", " DB", " DB", " DB", " BR"};
+const char aSign[kSubEffectLibrarySize][4]          = {"   ", " MS", " MS", " HZ", " DB", " DB", " DB", " DB", " BR"};
 const char bSign[kSubEffectLibrarySize][4]          = {"  %", "  %", "  %", " HZ", "  X", "  X", " DB", " DB", "  %"};
 const char cSign[kSubEffectLibrarySize][4]          = {"  %", " HZ", " HZ", " HZ", " MS", " MS", " HZ", " HZ", " DB"};
 const char dSign[kSubEffectLibrarySize][4]          = {"   ", "   ", "   ", "   ", " MS", " MS", "   ", "   ", "   "};
@@ -5165,6 +6893,17 @@ struct Effect {
     uint8_t num;
     bool active;
     uint8_t type;
+    // LFOs of A-D by their role in the type (kEffectOrder): lfoA / lfoB the two main values, lfoC / lfoD the two others
+    // (lfoC / lfoD since 2026-11-27); they follow the value, not the encoder (old A-B-C-D layout again)
+    uint8_t lfoA                                    = 0;        // first main value of the type (0 = none)
+    uint8_t lfoB                                    = 0;        // second main value of the type
+    uint8_t lfoC                                    = 0;        // first other value (DELAY TIME, CHORUS / FLANGER TIME, PHASER START, ...)
+    uint8_t lfoD                                    = 0;        // second other value (DELAY DAMPING, ... FEEDBACK, PHASER END, ...)
+    uint8_t lfoRev                                  = 0;        // LFO on REVERB (E, encoder 7)
+    uint8_t lfoMix                                  = 0;
+    // lfoA-D of every type, kept while another type is shown (2026-11-27, user: "each effect keeps its own"): a TYPE
+    // change stores the live lfoA-D of the old type here and takes the new type's (effectSwapTypeLfo)
+    uint8_t lfoType[kSubEffectLibrarySize][4]       = {};
 
     float dryFloat;
     float wetFloat;
@@ -5208,6 +6947,13 @@ struct Effect {
     void reset() {
         active = kInitialEffectActive;
         type = kInitialEffectType[num];
+        lfoA = 0;
+        lfoB = 0;
+        lfoC = 0;
+        lfoD = 0;
+        lfoRev = 0;
+        lfoMix = 0;
+        memset(lfoType, 0, sizeof(lfoType));
 
         // Delay
         subEffect[0].activeA = true;
@@ -5239,7 +6985,7 @@ struct Effect {
         subEffect[0].kInitialBData = kInitialDelayLevel;
         subEffect[0].kInitialCData = kInitialDelayFeedback;
         subEffect[0].kInitialDData = kInitialDelayDamping;
-        subEffect[0].kInitialEData = kInitialDelayDry;
+        subEffect[0].kInitialEData = kInitialEffectReverb;
         subEffect[0].kInitialFData = kInitialDelayWet;
 
         subEffect[0].aData = subEffect[0].kInitialAData;
@@ -5279,7 +7025,7 @@ struct Effect {
         subEffect[1].kInitialBData = kInitialChorusFeedback;
         subEffect[1].kInitialCData = kInitialChorusRate;
         subEffect[1].kInitialDData = kInitialChorusDepth;
-        subEffect[1].kInitialEData = kInitialChorusDry;
+        subEffect[1].kInitialEData = kInitialEffectReverb;
         subEffect[1].kInitialFData = kInitialChorusWet;
 
         subEffect[1].aData = subEffect[1].kInitialAData;
@@ -5319,7 +7065,7 @@ struct Effect {
         subEffect[2].kInitialBData = kInitialFlangerFeedback;
         subEffect[2].kInitialCData = kInitialFlangerRate;
         subEffect[2].kInitialDData = kInitialFlangerWidth;
-        subEffect[2].kInitialEData = kInitialFlangerDry;
+        subEffect[2].kInitialEData = kInitialEffectReverb;
         subEffect[2].kInitialFData = kInitialFlangerWet;
 
         subEffect[2].aData = subEffect[2].kInitialAData;
@@ -5359,7 +7105,7 @@ struct Effect {
         subEffect[3].kInitialBData = kInitialPhaserEndFreq;
         subEffect[3].kInitialCData = kInitialPhaserRate;
         subEffect[3].kInitialDData = kInitialPhaserFeedback;
-        subEffect[3].kInitialEData = kInitialPhaserDry;
+        subEffect[3].kInitialEData = kInitialEffectReverb;
         subEffect[3].kInitialFData = kInitialPhaserWet;
 
         subEffect[3].aData = subEffect[3].kInitialAData;
@@ -5399,7 +7145,7 @@ struct Effect {
         subEffect[4].kInitialBData = kInitialCompressorRate;
         subEffect[4].kInitialCData = kInitialCompressorAttackTime;
         subEffect[4].kInitialDData = kInitialCompressorReleaseTime;
-        subEffect[4].kInitialEData = kInitialCompressorDry;
+        subEffect[4].kInitialEData = kInitialEffectReverb;
         subEffect[4].kInitialFData = kInitialCompressorWet;
 
         subEffect[4].aData = subEffect[4].kInitialAData;
@@ -5439,7 +7185,7 @@ struct Effect {
         subEffect[5].kInitialBData = kInitialExpanderRate;
         subEffect[5].kInitialCData = kInitialExpanderAttackTime;
         subEffect[5].kInitialDData = kInitialExpanderReleaseTime;
-        subEffect[5].kInitialEData = kInitialExpanderDry;
+        subEffect[5].kInitialEData = kInitialEffectReverb;
         subEffect[5].kInitialFData = kInitialExpanderWet;
 
         subEffect[5].aData = subEffect[5].kInitialAData;
@@ -5479,7 +7225,7 @@ struct Effect {
         subEffect[6].kInitialBData = kInitialOverdriveThreshold;
         subEffect[6].kInitialCData = kInitialOverdriveTone;
         subEffect[6].kInitialDData = kInitialOverdriveDriveColor;
-        subEffect[6].kInitialEData = kInitialOverdriveDry;
+        subEffect[6].kInitialEData = kInitialEffectReverb;
         subEffect[6].kInitialFData = kInitialOverdriveWet;
 
         subEffect[6].aData = subEffect[6].kInitialAData;
@@ -5519,7 +7265,7 @@ struct Effect {
         subEffect[7].kInitialBData = kInitialDistortionThreshold;
         subEffect[7].kInitialCData = kInitialDistortionTone;
         subEffect[7].kInitialDData = kInitialDistortionAsym;
-        subEffect[7].kInitialEData = kInitialDistortionDry;
+        subEffect[7].kInitialEData = kInitialEffectReverb;
         subEffect[7].kInitialFData = kInitialDistortionWet;
 
         subEffect[7].aData = subEffect[7].kInitialAData;
@@ -5559,7 +7305,7 @@ struct Effect {
         subEffect[8].kInitialBData = kInitialBitcrusherSampleRate;
         subEffect[8].kInitialCData = kInitialBitcrusherThreshold;
         subEffect[8].kInitialDData = kInitialBitcrusherSmooth;
-        subEffect[8].kInitialEData = kInitialBitcrusherDry;
+        subEffect[8].kInitialEData = kInitialEffectReverb;
         subEffect[8].kInitialFData = kInitialBitcrusherWet;
 
         subEffect[8].aData = subEffect[8].kInitialAData;
@@ -5579,8 +7325,8 @@ struct Effect {
         distortion.reset();
         bitcrusher.reset();
 
-        memset((void*)delayAddress, 0, kDelayBufferSize * sizeof(float));
-        memset((void*)chorusAddress, 0, kChorusBufferSize * sizeof(float));
+        // the DELAY / CHORUS lines in SDRAM are not cleared (2026-11-27): the DSP reads only what it wrote since its reset,
+        // and the 384 KB memset on a project load cut a ringing tail and flushed the D-cache under the audio interrupt
         memset(flangerBuffer, 0, sizeof(flangerBuffer));
     }
 
@@ -5602,25 +7348,25 @@ const uint8_t kMinReverbDamping                     = 0;
 const uint8_t kMaxReverbDamping                     = 100;
 
 const uint8_t kMinReverbPreDelay                    = 0;
-const uint8_t kMaxReverbPreDelay                    = 19;
+const uint8_t kMaxReverbPreDelay                    = 100;
 
 const uint8_t kMinReverbSurround                    = 0;
-const uint8_t kMaxReverbSurround                    = 20;
+const uint8_t kMaxReverbSurround                    = 100;
 
-const uint8_t kMinReverbDry                         = 0;
-const uint8_t kMaxReverbDry                         = 100;
+const uint8_t kMinReverbLowCut                      = 0;                        // reverb input high-pass, index into
+const uint8_t kMaxReverbLowCut                      = 120;                      // kFilterFrequencyDataLibrary (0 = OFF ... 1 kHz)
 
-const uint8_t kMinReverbWet                         = 0;
-const uint8_t kMaxReverbWet                         = 100;
+const uint8_t kMinReverbMix                         = 0;                        // return level of the reverb
+const uint8_t kMaxReverbMix                         = 100;
 
 const bool kInitialReverbActive                     = true;
 const uint8_t kInitialReverbSize                    = 25;
 const uint8_t kInitialReverbDecay                   = 50;
 const uint8_t kInitialReverbDamping                 = 30;
 const uint8_t kInitialReverbPreDelay                = 5;
-const uint8_t kInitialReverbSurround                = 5;
-const uint8_t kInitialReverbDry                     = 100;
-const uint8_t kInitialReverbWet                     = 50;
+const uint8_t kInitialReverbSurround                = 25;
+const uint8_t kInitialReverbMix                     = 50;
+const uint8_t kInitialReverbLowCut                  = 0;                        // OFF
 
 #define REVERB_ANTI_DENORMAL 1.0e-9f
 
@@ -5630,26 +7376,107 @@ struct ReverbPreDelayData {
 };
 
 const struct ReverbPreDelayData kReverbPreDelayDataLibrary[] = {
-    {"        00", 0.000f}, 
-    {"        01", 0.001f}, 
-    {"        02", 0.002f}, 
-    {"        03", 0.003f}, 
-    {"        04", 0.004f}, 
-    {"        05", 0.005f}, 
-    {"        06", 0.006f}, 
-    {"        07", 0.007f}, 
-    {"        08", 0.008f}, 
-    {"        09", 0.009f}, 
-    {"        10", 0.010f}, 
-    {"        20", 0.020f}, 
-    {"        30", 0.030f}, 
-    {"        40", 0.040f}, 
-    {"        50", 0.050f}, 
-    {"        60", 0.060f}, 
-    {"        70", 0.070f}, 
-    {"        80", 0.080f}, 
-    {"        90", 0.090f}, 
-    {"       100", 0.100f}};
+    {"        00", 0.0f},
+    {"        01", 0.001f},
+    {"        02", 0.002f},
+    {"        03", 0.003f},
+    {"        04", 0.004f},
+    {"        05", 0.005f},
+    {"        06", 0.006f},
+    {"        07", 0.007f},
+    {"        08", 0.008f},
+    {"        09", 0.009f},
+    {"        10", 0.01f},
+    {"        11", 0.011f},
+    {"        12", 0.012f},
+    {"        13", 0.013f},
+    {"        14", 0.014f},
+    {"        15", 0.015f},
+    {"        16", 0.016f},
+    {"        17", 0.017f},
+    {"        18", 0.018f},
+    {"        19", 0.019f},
+    {"        20", 0.02f},
+    {"        21", 0.021f},
+    {"        22", 0.022f},
+    {"        23", 0.023f},
+    {"        24", 0.024f},
+    {"        25", 0.025f},
+    {"        26", 0.026f},
+    {"        27", 0.027f},
+    {"        28", 0.028f},
+    {"        29", 0.029f},
+    {"        30", 0.03f},
+    {"        31", 0.031f},
+    {"        32", 0.032f},
+    {"        33", 0.033f},
+    {"        34", 0.034f},
+    {"        35", 0.035f},
+    {"        36", 0.036f},
+    {"        37", 0.037f},
+    {"        38", 0.038f},
+    {"        39", 0.039f},
+    {"        40", 0.04f},
+    {"        41", 0.041f},
+    {"        42", 0.042f},
+    {"        43", 0.043f},
+    {"        44", 0.044f},
+    {"        45", 0.045f},
+    {"        46", 0.046f},
+    {"        47", 0.047f},
+    {"        48", 0.048f},
+    {"        49", 0.049f},
+    {"        50", 0.05f},
+    {"        51", 0.051f},
+    {"        52", 0.052f},
+    {"        53", 0.053f},
+    {"        54", 0.054f},
+    {"        55", 0.055f},
+    {"        56", 0.056f},
+    {"        57", 0.057f},
+    {"        58", 0.058f},
+    {"        59", 0.059f},
+    {"        60", 0.06f},
+    {"        61", 0.061f},
+    {"        62", 0.062f},
+    {"        63", 0.063f},
+    {"        64", 0.064f},
+    {"        65", 0.065f},
+    {"        66", 0.066f},
+    {"        67", 0.067f},
+    {"        68", 0.068f},
+    {"        69", 0.069f},
+    {"        70", 0.07f},
+    {"        71", 0.071f},
+    {"        72", 0.072f},
+    {"        73", 0.073f},
+    {"        74", 0.074f},
+    {"        75", 0.075f},
+    {"        76", 0.076f},
+    {"        77", 0.077f},
+    {"        78", 0.078f},
+    {"        79", 0.079f},
+    {"        80", 0.08f},
+    {"        81", 0.081f},
+    {"        82", 0.082f},
+    {"        83", 0.083f},
+    {"        84", 0.084f},
+    {"        85", 0.085f},
+    {"        86", 0.086f},
+    {"        87", 0.087f},
+    {"        88", 0.088f},
+    {"        89", 0.089f},
+    {"        90", 0.09f},
+    {"        91", 0.091f},
+    {"        92", 0.092f},
+    {"        93", 0.093f},
+    {"        94", 0.094f},
+    {"        95", 0.095f},
+    {"        96", 0.096f},
+    {"        97", 0.097f},
+    {"        98", 0.098f},
+    {"        99", 0.099f},
+    {"       100", 0.1f}};
 
 struct ReverbSurroundData {
     char nameLongR[11];
@@ -5657,27 +7484,107 @@ struct ReverbSurroundData {
 };
 
 const struct ReverbSurroundData kReverbSurroundDataLibrary[] = {
-    {"        00", 0.000f}, 
-    {"        05", 0.001f}, 
-    {"        10", 0.002f}, 
-    {"        15", 0.003f}, 
-    {"        20", 0.004f}, 
-    {"        25", 0.005f}, 
-    {"        30", 0.006f}, 
-    {"        35", 0.007f}, 
-    {"        40", 0.008f}, 
-    {"        45", 0.009f}, 
-    {"        50", 0.010f}, 
-    {"        55", 0.011f}, 
-    {"        60", 0.012f}, 
-    {"        65", 0.013f}, 
-    {"        70", 0.014f}, 
-    {"        75", 0.015f}, 
-    {"        80", 0.016f}, 
-    {"        85", 0.017f}, 
-    {"        90", 0.018f}, 
-    {"        95", 0.019f}, 
-    {"       100", 0.020f}};
+    {"        00", 0.0f},
+    {"        01", 0.0002f},
+    {"        02", 0.0004f},
+    {"        03", 0.0006f},
+    {"        04", 0.0008f},
+    {"        05", 0.001f},
+    {"        06", 0.0012f},
+    {"        07", 0.0014f},
+    {"        08", 0.0016f},
+    {"        09", 0.0018f},
+    {"        10", 0.002f},
+    {"        11", 0.0022f},
+    {"        12", 0.0024f},
+    {"        13", 0.0026f},
+    {"        14", 0.0028f},
+    {"        15", 0.003f},
+    {"        16", 0.0032f},
+    {"        17", 0.0034f},
+    {"        18", 0.0036f},
+    {"        19", 0.0038f},
+    {"        20", 0.004f},
+    {"        21", 0.0042f},
+    {"        22", 0.0044f},
+    {"        23", 0.0046f},
+    {"        24", 0.0048f},
+    {"        25", 0.005f},
+    {"        26", 0.0052f},
+    {"        27", 0.0054f},
+    {"        28", 0.0056f},
+    {"        29", 0.0058f},
+    {"        30", 0.006f},
+    {"        31", 0.0062f},
+    {"        32", 0.0064f},
+    {"        33", 0.0066f},
+    {"        34", 0.0068f},
+    {"        35", 0.007f},
+    {"        36", 0.0072f},
+    {"        37", 0.0074f},
+    {"        38", 0.0076f},
+    {"        39", 0.0078f},
+    {"        40", 0.008f},
+    {"        41", 0.0082f},
+    {"        42", 0.0084f},
+    {"        43", 0.0086f},
+    {"        44", 0.0088f},
+    {"        45", 0.009f},
+    {"        46", 0.0092f},
+    {"        47", 0.0094f},
+    {"        48", 0.0096f},
+    {"        49", 0.0098f},
+    {"        50", 0.01f},
+    {"        51", 0.0102f},
+    {"        52", 0.0104f},
+    {"        53", 0.0106f},
+    {"        54", 0.0108f},
+    {"        55", 0.011f},
+    {"        56", 0.0112f},
+    {"        57", 0.0114f},
+    {"        58", 0.0116f},
+    {"        59", 0.0118f},
+    {"        60", 0.012f},
+    {"        61", 0.0122f},
+    {"        62", 0.0124f},
+    {"        63", 0.0126f},
+    {"        64", 0.0128f},
+    {"        65", 0.013f},
+    {"        66", 0.0132f},
+    {"        67", 0.0134f},
+    {"        68", 0.0136f},
+    {"        69", 0.0138f},
+    {"        70", 0.014f},
+    {"        71", 0.0142f},
+    {"        72", 0.0144f},
+    {"        73", 0.0146f},
+    {"        74", 0.0148f},
+    {"        75", 0.015f},
+    {"        76", 0.0152f},
+    {"        77", 0.0154f},
+    {"        78", 0.0156f},
+    {"        79", 0.0158f},
+    {"        80", 0.016f},
+    {"        81", 0.0162f},
+    {"        82", 0.0164f},
+    {"        83", 0.0166f},
+    {"        84", 0.0168f},
+    {"        85", 0.017f},
+    {"        86", 0.0172f},
+    {"        87", 0.0174f},
+    {"        88", 0.0176f},
+    {"        89", 0.0178f},
+    {"        90", 0.018f},
+    {"        91", 0.0182f},
+    {"        92", 0.0184f},
+    {"        93", 0.0186f},
+    {"        94", 0.0188f},
+    {"        95", 0.019f},
+    {"        96", 0.0192f},
+    {"        97", 0.0194f},
+    {"        98", 0.0196f},
+    {"        99", 0.0198f},
+    {"       100", 0.02f}};
 
 typedef enum {
     REV_ACTION_NONE                                 = 0x00,
@@ -5727,116 +7634,35 @@ struct ReverbMixTransition {
     ReverbTransitionAction actionWet;
 };
 
+// RT60 (s) of the reverb from SIZE and DECAY (0..100), the old engine's comb feedback g = 0.70 + 0.15 SIZE + 0.13 DECAY
+// at the mean comb length (1378 samples): 0.6 s at 0 / 0 .. 10.7 s at 100 / 100. The panel (common ReverbGraph) uses the same.
+inline float reverbRt60(uint8_t size_, float decay_) {
+    const float g = 0.70f + (0.0015f * (float)size_) + (0.0013f * (float)decay_);
+    return (-3.0f * 1378.0f) / ((float)AUDIO_SAMPLE_RATE * log10f(g));
+}
+
 struct Reverb {
     bool active;
-    uint8_t size;                                   // 0-100: Physical room scale
-    uint8_t decay;                                  // 0-100: Tail duration length
-    uint8_t damping;                                // 0-100: High-frequency absorption (LPF)
-    uint8_t preDelay;                               // Index for pre-delay time
-    uint8_t surround;                               // Index for stereo width
-    uint8_t dry;                                    // 0-100: Dry signal level
-    uint8_t wet;                                    // 0-100: Effect signal level
+    uint8_t size;                                   // 0-100: room scale (comb lengths 60 .. 100 %) and, with DECAY, the RT60 (reverbRt60)
+    uint8_t decay;                                  // 0-100: RT60 with SIZE: 0.6 .. 10.7 s
+    uint8_t damping;                                // 0-100: high-frequency absorption (LPF in the combs)
+    uint8_t preDelay;                               // index into kReverbPreDelayDataLibrary
+    uint8_t surround;                               // index into kReverbSurroundDataLibrary (right channel delay)
+    uint8_t mix;                                    // 0-100: return level, equal power (UI_REDESIGN.md 5)
+    uint8_t lowCut;                                 // input high-pass, index into kFilterFrequencyDataLibrary (0 = OFF)
+    uint8_t lfoMix = 0;                             // LFO on MIX (0 = none), read every audio block
+    uint8_t lfoDecay = 0;                           // LFO on DECAY (between 0 and DECAY)
+    uint8_t lfoDamp = 0;                            // LFO on DAMPING (between 0 and DAMPING)
+    uint8_t lfoLowCut = 0;                          // LFO on LOW CUT (log axis 20 Hz .. LOW CUT; nothing while OFF)
+    uint8_t lfoPre = 0;                             // LFO on PREDELAY (0 .. PREDELAY; changes crossfade), 2026-11-27
+    uint8_t lfoSur = 0;                             // LFO on SURROUND (0 .. SURROUND: width and Haas delay)
 
+    // The reverb engine, its delay lines and smoothing live in DTCM (ControllerAudio.cpp) and read
+    // these values once per audio block; nothing here is touched by the audio interrupt.
+    ReverbGenTransition genTransition;              // unused since the DSP step (kept for the old transition code)
+    ReverbMixTransition mixTransition;
     float dryFloat;
     float wetFloat;
-
-    ReverbGenTransition genTransition;
-    ReverbMixTransition mixTransition;
-
-    const bool limitMix                             = true;
-    const uint8_t limitMixData                      = 150;
-
-    // Pre-Delay
-    uint16_t preDelay_lag;
-    uint16_t preDelay_playInterval;
-    uint16_t preDelay_recordInterval;
-
-    const static uint16_t kPreDelayBufferSize       = 4500;
-    float preDelayBuffer[kPreDelayBufferSize]       = {0.0f};
-
-    // Surround
-    uint16_t surround_lag;
-    uint16_t surround_playInterval;
-    uint16_t surround_recordInterval;
-
-    const static uint16_t kSurroundBufferSize       = 900;
-    float surroundBuffer[kSurroundBufferSize]       = {0.0f};
-
-    // Comb filters
-    const static uint16_t comb1Size                 = 1116;
-    const static uint16_t comb2Size                 = 1188;
-    const static uint16_t comb3Size                 = 1277;
-    const static uint16_t comb4Size                 = 1356;
-    const static uint16_t comb5Size                 = 1422;
-    const static uint16_t comb6Size                 = 1491;
-    const static uint16_t comb7Size                 = 1557;
-    const static uint16_t comb8Size                 = 1617;
-
-    uint16_t comb1Index                             = 0;
-    uint16_t comb2Index                             = 0; 
-    uint16_t comb3Index                             = 0; 
-    uint16_t comb4Index                             = 0;
-    uint16_t comb5Index                             = 0; 
-    uint16_t comb6Index                             = 0; 
-    uint16_t comb7Index                             = 0; 
-    uint16_t comb8Index                             = 0;
-
-    // Filter states
-    float comb1Filter                               = 0.0f; 
-    float comb2Filter                               = 0.0f; 
-    float comb3Filter                               = 0.0f; 
-    float comb4Filter                               = 0.0f;
-    float comb5Filter                               = 0.0f; 
-    float comb6Filter                               = 0.0f; 
-    float comb7Filter                               = 0.0f; 
-    float comb8Filter                               = 0.0f;
-
-    // Comb filter outputs
-    float comb1Out                                  = 0.0f; 
-    float comb2Out                                  = 0.0f; 
-    float comb3Out                                  = 0.0f; 
-    float comb4Out                                  = 0.0f;
-    float comb5Out                                  = 0.0f; 
-    float comb6Out                                  = 0.0f; 
-    float comb7Out                                  = 0.0f; 
-    float comb8Out                                  = 0.0f;
-
-    float comb1Buffer[comb1Size]; 
-    float comb2Buffer[comb2Size]; 
-    float comb3Buffer[comb3Size]; 
-    float comb4Buffer[comb4Size];
-    float comb5Buffer[comb5Size]; 
-    float comb6Buffer[comb6Size]; 
-    float comb7Buffer[comb7Size]; 
-    float comb8Buffer[comb8Size];
-
-    // Internal coefficients
-    float combFeedback;                             // Controlled by Size and Decay
-    float combDecay1;                               // Damping (Filter state)
-    float combDecay2;                               // Damping (Input gain)
-
-    // All-Pass filters 
-    const static uint16_t apass1Size                = 225;
-    const static uint16_t apass2Size                = 556;
-    const static uint16_t apass3Size                = 441;
-    const static uint16_t apass4Size                = 341;
-
-    uint16_t apass1Index                            = 0; 
-    uint16_t apass2Index                            = 0; 
-    uint16_t apass3Index                            = 0; 
-    uint16_t apass4Index                            = 0;
-
-    // All-pass filter outputs
-    float apass1Out                                 = 0.0f; 
-    float apass2Out                                 = 0.0f; 
-    float apass3Out                                 = 0.0f; 
-    float apass4Out                                 = 0.0f;
-
-    float apass1Buffer[apass1Size];
-    float apass2Buffer[apass2Size]; 
-    float apass3Buffer[apass3Size]; 
-    float apass4Buffer[apass4Size];
-    float apassFeedback                             = 0.35f;
 
     void initialize() {
         active = kInitialReverbActive;
@@ -5845,112 +7671,25 @@ struct Reverb {
         damping = kInitialReverbDamping;
         preDelay = kInitialReverbPreDelay;
         surround = kInitialReverbSurround;
-        dry = kInitialReverbDry;
-        wet = kInitialReverbWet;
-
-        dryFloat = kNumberDataLibrary[dry].stdMultiplier;
-        wetFloat = kNumberDataLibrary[wet].stdMultiplier;
-
-        updateFeedback();
-        setDamping(damping);
-        cleanMemory();
-
-        preDelay_lag = (uint16_t)(AUDIO_SAMPLE_RATE * kReverbPreDelayDataLibrary[preDelay].data);
-        preDelay_playInterval = 0;
-        preDelay_recordInterval = preDelay_lag;
-
-        surround_lag = (uint16_t)(AUDIO_SAMPLE_RATE * kReverbSurroundDataLibrary[surround].data);
-        surround_playInterval = 0;
-        surround_recordInterval = surround_lag;
+        mix = kInitialReverbMix;
+        lowCut = kInitialReverbLowCut;
+        lfoMix = 0;
+        lfoDecay = 0;
+        lfoDamp = 0;
+        lfoLowCut = 0;
+        lfoPre = 0;
+        lfoSur = 0;
+        dryFloat = 1.0f;
+        wetFloat = kNumberDataLibrary[mix].stdMultiplier;
     }
 
-    void updateFeedback() {
-        float s = (float)size / 100.0f;
-        float d = (float)decay / 100.0f;
-        combFeedback = 0.70f + (s * 0.15f) + (d * 0.13f);
-    }
-
-    void setSize(uint8_t size_) {
-        size = size_;
-        updateFeedback();
-    }
-
-    void setDecay(uint8_t decay_) {
-        decay = decay_;
-        updateFeedback();
-    }
-
-    void setDamping(uint8_t damping_) {
-        damping = damping_;
-        float d = (float)damping / 100.0f;
-        combDecay1 = 0.05f + (d * 0.45f);
-        combDecay2 = 1.0f - combDecay1;
-    }
-
-    void setPreDelay(float preDelay_) {
-        preDelay_lag = (uint16_t)(AUDIO_SAMPLE_RATE * preDelay_);
-        int16_t playInterval_ = (int16_t)preDelay_recordInterval - (int16_t)preDelay_lag;
-        if (playInterval_ < 0) playInterval_ += kPreDelayBufferSize;
-        preDelay_playInterval = playInterval_;
-    }
-
-    void setSurround(float surround_) {
-        surround_lag = (uint16_t)(AUDIO_SAMPLE_RATE * surround_);
-        int16_t playInterval_ = (int16_t)surround_recordInterval - (int16_t)surround_lag;
-        if (playInterval_ < 0) playInterval_ += kSurroundBufferSize;
-        surround_playInterval = playInterval_;
-    }
-
-    void cleanPreDelayBuffer() { memset(preDelayBuffer, 0, sizeof(preDelayBuffer)); }
-
-    void cleanWidthDelayBuffer() { memset(surroundBuffer, 0, sizeof(surroundBuffer)); }
-
-    void cleanCombBuffer() {
-        memset(comb1Buffer, 0, sizeof(comb1Buffer));
-        memset(comb2Buffer, 0, sizeof(comb2Buffer));
-        memset(comb3Buffer, 0, sizeof(comb3Buffer));
-        memset(comb4Buffer, 0, sizeof(comb4Buffer));
-        memset(comb5Buffer, 0, sizeof(comb5Buffer));
-        memset(comb6Buffer, 0, sizeof(comb6Buffer));
-        memset(comb7Buffer, 0, sizeof(comb7Buffer));
-        memset(comb8Buffer, 0, sizeof(comb8Buffer));
-    }
-    void cleanApassBuffer() {
-        memset(apass1Buffer, 0, sizeof(apass1Buffer));
-        memset(apass2Buffer, 0, sizeof(apass2Buffer));
-        memset(apass3Buffer, 0, sizeof(apass3Buffer));
-        memset(apass4Buffer, 0, sizeof(apass4Buffer));
-    }
-
-    void cleanMemory() {
-        cleanPreDelayBuffer();
-        cleanWidthDelayBuffer();
-        cleanCombBuffer();
-        cleanApassBuffer();
-        comb1Filter = comb2Filter = comb3Filter = comb4Filter = 0.0f;
-        comb5Filter = comb6Filter = comb7Filter = comb8Filter = 0.0f;
-    }
+    void setSize(uint8_t size_) { size = size_; }
+    void setDecay(uint8_t decay_) { decay = decay_; }
+    void setDamping(uint8_t damping_) { damping = damping_; }
+    void setPreDelay(float) {}                      // the engine reads preDelay itself
+    void setSurround(float) {}                      // the engine reads surround itself
+    void cleanMemory() {}
 };
-
-static inline float processReverbComb(float* buffer, uint16_t& index, const uint16_t size, float& filterState, float input, float feedback, float decay1, float decay2) {
-    float output = buffer[index];
-
-    // Damping LPF
-    filterState = (output * decay2) + (filterState * decay1);
-
-    // Write back with feedback
-    buffer[index] = input + (filterState * feedback);
-    if (++index >= size) index = 0;
-    return output;
-}
-
-static inline float processReverbAllpass(float* buffer, uint16_t& index, const uint16_t size, float input, float feedback) {
-    float bufferedValue = buffer[index];
-    float output = bufferedValue - input;
-    buffer[index] = input + (bufferedValue * feedback);
-    if (++index >= size) index = 0;
-    return output;
-}
 
 ////////////////////////////////////////////////////////////////////////////////
 /* Lfo Constants -------------------------------------------------------------*/
@@ -5968,12 +7707,20 @@ const uint8_t kMaxLfoPhase                          = 7;
 const uint8_t kMinLfoDepth                          = 0;
 const uint8_t kMaxLfoDepth                          = 100;
 
+const uint8_t kMinLfoShape                          = 0;                        // wave symmetry, 50 = neutral
+const uint8_t kMaxLfoShape                          = 100;
+
+const uint8_t kMinLfoJitter                         = 0;                        // random deviation per read
+const uint8_t kMaxLfoJitter                         = 100;
+
 const bool kInitialLfoActive                        = false;
 const uint8_t kInitialLfoType                       = 0;
 const uint8_t kInitialLfoRate                       = 5;
 const uint8_t kInitialLfoPhase                      = 0;
 const bool kInitialLfoInvert                        = false;
 const uint8_t kInitialLfoDepth                      = 100;
+const uint8_t kInitialLfoShape                      = 50;
+const uint8_t kInitialLfoJitter                     = 0;
 
 const float kLfoSampleSize                          = 3200;
 
@@ -6015,15 +7762,15 @@ struct LfoPhaseData {
     uint16_t graphStart;
 };
 
-const struct LfoPhaseData kLfoPhaseDataLibrary[] = {
+const struct LfoPhaseData kLfoPhaseDataLibrary[] = {  // 45 degree steps of the 3200-sample table (was 210 samples = 23.6 degrees)
     {"000", "        00", 0, 0},
-    {"045", "        45", 210, 8},
-    {"090", "        90", 420, 16},
-    {"135", "       135", 630, 22},
-    {"180", "       180", 840, 30},
-    {"225", "       225", 1050, 38},
-    {"270", "       270", 1260, 46},
-    {"315", "       315", 1470, 52}};
+    {"045", "        45", 400, 8},
+    {"090", "        90", 800, 16},
+    {"135", "       135", 1200, 22},
+    {"180", "       180", 1600, 30},
+    {"225", "       225", 2000, 38},
+    {"270", "       270", 2400, 46},
+    {"315", "       315", 2800, 52}};
 struct LfoNameData {
     char nameShortR[4];
 };
@@ -6073,12 +7820,15 @@ struct Lfo {
     uint8_t phase                                   = kInitialLfoPhase;
     uint8_t invert                                  = kInitialLfoInvert;
     uint8_t depth                                   = kInitialLfoDepth;
+    uint8_t shape                                   = kInitialLfoShape;     // phase warp, 50 = neutral (lfo_offset)
+    uint8_t jitter                                  = kInitialLfoJitter;    // random deviation per read (lfo_offset)
 
     float sampleStart                               = 0;
     float sampleCounter                             = 0;
-    float sampleInc                                 = (kSampleSize * kLfoRateDataLibrary[kInitialLfoRate].rate) / (kMeasureInterval * kInitialMeasure);
+    float sampleInc                                 = (kLfoSampleSize * kLfoRateDataLibrary[kInitialLfoRate].rate) / (kMeasureInterval * kInitialMeasure);  // same scale as the runtime update (was kSampleSize)
 
     float data;
+    float cycleJitter                               = 0.0f;                 // module JITTER: -1 .. 1, drawn at each cycle start (TIM15)
 
     Lfo(uint8_t number_) : number(number_) {}
     ~Lfo() {}
@@ -6109,8 +7859,17 @@ const uint8_t kMaxLayerTiming                       = 100;
 const uint8_t kMinLayerProbability                  = 0;
 const uint8_t kMaxLayerProbability                  = 100;
 
+const uint8_t kMinLayerAttack                       = 0;                        // fade-in at the start, % of START-END (0 = OFF)
+const uint8_t kMaxLayerAttack                       = 100;
+const uint8_t kMinLayerDecay                        = 0;                        // fade-out at the end, % of START-END (0 = OFF)
+const uint8_t kMaxLayerDecay                        = 100;
+const uint8_t kMinLayerHumanize                     = 0;                        // random delay per beat, %
+const uint8_t kMaxLayerHumanize                     = 100;
+const uint8_t kMinLayerSend                         = 0;                        // REVERB / FILTER 1-2 / EFFECT 1-2 %
+const uint8_t kMaxLayerSend                         = 100;
+
 const uint8_t kMinLayerFillType                     = 0;
-const uint8_t kMaxLayerFillType                     = 6;
+const uint8_t kMaxLayerFillType                     = 7;    // OFF, BASIC, WAVE, TRAP-A..D, SWING
 
 const uint8_t kMinLayerPatternType                  = 0;
 const uint8_t kMaxLayerPatternType                  = 7;
@@ -6138,6 +7897,10 @@ const uint8_t kInitialLayerStart                    = 0;
 const uint8_t kInitialLayerEnd                      = 100;
 const uint8_t kInitialLayerTiming                   = 0;
 const uint8_t kInitialLayerProbability              = 100;
+const uint8_t kInitialLayerAttack                   = 0;
+const uint8_t kInitialLayerDecay                    = 0;                        // OFF
+const uint8_t kInitialLayerHumanize                 = 0;
+const uint8_t kInitialLayerSend                     = 100;  // as the old serial chain: every layer through every module, the module MIX sets the amount
 
 const uint8_t kInitialLayerEq                       = 1;
 const uint8_t kInitialLayerFilter                   = 2;
@@ -6150,15 +7913,158 @@ const uint8_t kInitialLayerLfo                      = 0;
 
 const uint8_t kLayerLibrarySize                     = 10;
 const uint8_t kBankLibrarySize                      = 5;
-const uint16_t kBeatLibrarySize                     = 64;
+const uint16_t kBeatLibrarySize                     = 128;   // beats per bank (64 in file format 1)
 const uint16_t kBeatFillLibrarySize                 = 32;
+
+/* SYNTH layers, UI_REDESIGN.md "SYNTH A / SYNTH B" ---------------------------*/
+// Every layer is a SAMPLE or a SYNTH layer (Layer::source; ADD + encoder 1 on INST-1 switches it after a
+// confirmation, 2026-11-26). Sound: ControllerAudio.cpp (audio_synthVoice, synth_trigger; one voice per layer).
+
+enum LayerSource : uint8_t { LAYER_SAMPLE = 0, LAYER_SYNTH = 1 };
+// New project / drumkit: all SAMPLE (user decision 2026-11-26; was 01-05). Format 1 files load all SAMPLE too
+// (user decision 2026-12-04: the released firmware had no synth layers; was 01-08 SAMPLE, 09-10 SYNTH).
+const uint8_t kDefaultSampleLayers                  = kLayerLibrarySize;
+inline uint8_t layerDefaultSource(uint8_t layerNum_) {
+    return (layerNum_ < kDefaultSampleLayers) ? LAYER_SAMPLE : LAYER_SYNTH;
+}
+static_assert(kPluckVoiceCount == kLayerLibrarySize, "one PLUCK line per layer");
+
+enum SynthKind : uint8_t { SYNTH_DRUM = 0, SYNTH_MELODIC = 1 };
+const uint8_t kSynthKindCount                       = 2;
+const uint8_t kSynthEngineCount                     = 5;    // engines per kind
+const uint8_t kSynthEngineTotal                     = kSynthKindCount * kSynthEngineCount;
+
+// Engine parameter value types: PCT 0..100 %, BIPCT 0..100 shown -50..+50 %, WAVE list, RATIO table, CENT 0..50
+enum SynthParamType : uint8_t { SPT_PCT = 0, SPT_BIPCT = 1, SPT_WAVE = 2, SPT_RATIO = 3, SPT_CENT = 4 };
+
+struct SynthParamDef {
+    char header[11];
+    uint8_t type;           // SynthParamType
+    uint8_t max;
+    uint8_t def;
+};
+
+struct SynthEngineDef {
+    char name[11];          // right aligned, 10 chars
+    SynthParamDef param[4]; // A, B, C, D
+};
+
+const char kSynthKindName[kSynthKindCount][11]      = {"      DRUM", "   MELODIC"};
+const char kSynthWaveName[4][11]                    = {"       SAW", "    SQUARE", "  TRIANGLE", "      SINE"};
+const uint8_t kSynthRatioMax                        = 30;   // RATIO = 0.50 + 0.25 * index (0.50 .. 8.00)
+const uint8_t kSynthNoteMax                         = 60;   // C2 .. C7
+const uint8_t kSynthDefaultPitch                    = 24;   // C4
+
+const SynthEngineDef kSynthEngineLibrary[kSynthEngineTotal] = {
+    // DRUM
+    {"      KICK", {{"SWEEP     ", SPT_PCT, 100, 60}, {"SWEEP TIME", SPT_PCT, 100, 30}, {"CLICK     ", SPT_PCT, 100, 20}, {"DRIVE     ", SPT_PCT, 100, 0}}},
+    {"     SNARE", {{"TONE      ", SPT_PCT, 100, 50}, {"SNAP      ", SPT_PCT, 100, 60}, {"COLOR     ", SPT_PCT, 100, 60}, {"SWEEP     ", SPT_PCT, 100, 20}}},
+    {"       TOM", {{"SWEEP     ", SPT_PCT, 100, 40}, {"SWEEP TIME", SPT_PCT, 100, 40}, {"NOISE     ", SPT_PCT, 100, 10}, {"DRIVE     ", SPT_PCT, 100, 0}}},
+    {"       HAT", {{"METAL     ", SPT_PCT, 100, 60}, {"COLOR     ", SPT_PCT, 100, 70}, {"RESONANCE ", SPT_PCT, 100, 30}, {"DRIVE     ", SPT_PCT, 100, 0}}},
+    {"      CLAP", {{"SPREAD    ", SPT_PCT, 100, 40}, {"COLOR     ", SPT_PCT, 100, 60}, {"TAIL      ", SPT_PCT, 100, 40}, {"DRIVE     ", SPT_PCT, 100, 0}}},
+    // MELODIC
+    {"    ANALOG", {{"WAVE      ", SPT_WAVE, 3, 0}, {"SHAPE     ", SPT_PCT, 100, 0}, {"SUB       ", SPT_PCT, 100, 0}, {"DETUNE    ", SPT_CENT, 50, 10}}},
+    {"        FM", {{"RATIO     ", SPT_RATIO, kSynthRatioMax, 2}, {"INDEX     ", SPT_PCT, 100, 40}, {"FEEDBACK  ", SPT_PCT, 100, 0}, {"INDEX ENV ", SPT_PCT, 100, 50}}},
+    {"   AM/RING", {{"RATIO     ", SPT_RATIO, kSynthRatioMax, 6}, {"DEPTH     ", SPT_PCT, 100, 50}, {"WAVE      ", SPT_WAVE, 3, 3}, {"SUB       ", SPT_PCT, 100, 0}}},
+    {"      FOLD", {{"FOLD      ", SPT_PCT, 100, 40}, {"SYMMETRY  ", SPT_BIPCT, 100, 50}, {"SUB       ", SPT_PCT, 100, 0}, {"FOLD ENV  ", SPT_PCT, 100, 50}}},
+    {"     PLUCK", {{"DAMPING   ", SPT_PCT, 100, 40}, {"BRIGHT    ", SPT_PCT, 100, 60}, {"BODY      ", SPT_PCT, 100, 20}, {"NOISE     ", SPT_PCT, 100, 20}}}};
+
+/* File format (UI_REDESIGN.md 7) ------------------------------------------*/
+// Version in the 1500-byte main block of projects and drumkits: [175] = 'V', [176] = version
+// (older files have 0 there = version 1). Two released formats (user decision 2026-12-04):
+//   1: firmware up to V1.02: main block, songs of 64 beats per bank in the old beat bit layout, nothing after them.
+//   2: firmware V1.10: main block; songs of 128 beats per bank (beat LEVEL layout); then before "EOF" the extension
+//      block ("EXT" + version, global values, 10 layers with SAMPLE / SYNTH in layer byte 70), the LFO block ("LFO" +
+//      version), and for projects the per-beat synth data of all 10 layers and the per-beat TUNE.
+// Format 1 files are converted to 2 at boot (sd_convertOldFiles). The development layouts written as 2 - 8 before
+// 2026-12-04 never left the test cards and are not read (refused by the size check or as a newer version).
+// Raise kFileFormatVersion on every layout change of a released firmware.
+const uint8_t kFileFormatVersion                    = 2;
+const uint16_t kFileVersionMarkByte                 = 175;
+const uint16_t kFileVersionByte                     = 176;
+const uint16_t kFileHeaderSize                      = 25;   // kFileRef / kDrumkitRef
+const uint16_t kFileMainSize                        = 1500; // = kDrumkitByteSize
+const uint16_t kFileSongSize                        = kSongByteSize;
+const uint16_t kFileExtGlobalSize                   = 64;
+const uint16_t kFileExtLayerSize                    = 80;
+const uint16_t kFileExtMainSize                     = kFileExtGlobalSize + kLayerLibrarySize * kFileExtLayerSize;          // 864
+// LFO block (format 2): "LFO" + version; EFFECT 1 / 2 lfoA-D of every type ([4 + (effect x 9 + type) x 4 +
+// role]); per layer the synth A-D LFOs of every engine and the synth PITCH / ATTACK / DECAY LFOs ([kFileExtLfoLayer +
+// layer x 43 + engine x 4 + k], then + 40 / 41 / 42). Between the extension main block and the per-beat synth data.
+const uint16_t kFileExtLfoSize                      = 512;
+const uint16_t kFileExtLfoLayer                     = 4 + 2 * kSubEffectLibrarySize * 4;                                    // 76
+const uint16_t kFileExtLfoLayerSize                 = kSynthEngineTotal * 4 + 3;                                             // 43
+static_assert(kFileExtLfoLayer + kLayerLibrarySize * kFileExtLfoLayerSize <= kFileExtLfoSize, "LFO block");
+const uint16_t kFileExtSynthSize                    = kLayerLibrarySize * kBankLibrarySize * kBeatLibrarySize * 3;           // 19200
+const uint32_t kFileExtOffset                       = kFileHeaderSize + kFileMainSize + kLayerLibrarySize * kFileSongSize;   // 27185 (format 1-4: 14385)
+const uint32_t kDrumkitExtOffset                    = kFileHeaderSize + kFileMainSize;                                       // 1525
+static_assert(kSongByteSize == 1 + kBankLibrarySize * (1 + kBeatLibrarySize * 4), "song block = 'l' + banks of 'b' + beats x 4 bytes");
+
+// Song layout by file version: 128 beats per bank from format 2, 64 in format 1. The loader reads both.
+inline uint16_t fileBeatsPerBank(uint8_t version_) { return (version_ >= 2) ? kBeatLibrarySize : 64; }
+inline uint16_t fileBankSize(uint8_t version_) { return (uint16_t)(1 + (fileBeatsPerBank(version_) * 4)); }
+inline uint16_t fileSongSize(uint8_t version_) { return (uint16_t)(1 + (kBankLibrarySize * fileBankSize(version_))); }
+inline uint32_t fileExtOffset(uint8_t version_) { return kFileHeaderSize + kFileMainSize + ((uint32_t)kLayerLibrarySize * fileSongSize(version_)); }
+// Per-beat synth data of all 10 layers (format 2; format 1 has none).
+inline uint8_t fileExtSynthLayers(uint8_t version_) { return (version_ >= 2) ? kLayerLibrarySize : 0; }
+inline uint8_t fileExtSynthFirst(uint8_t version_) { return (uint8_t)(kLayerLibrarySize - fileExtSynthLayers(version_)); }
+inline uint16_t fileExtLfoSize(uint8_t version_) { return (version_ >= 2) ? kFileExtLfoSize : 0; }
+inline uint16_t fileExtSynthSize(uint8_t version_) { return (uint16_t)(fileExtSynthLayers(version_) * kBankLibrarySize * fileBeatsPerBank(version_) * 3); }
+// Per-beat TUNE (format 2): one signed byte per beat, [layer][bank][beat], after the per-beat synth data (projects only).
+inline uint16_t fileExtTuneSize(uint8_t version_) { return (version_ >= 2) ? (uint16_t)(kLayerLibrarySize * kBankLibrarySize * kBeatLibrarySize) : 0; }
+const int8_t kBeatTuneMax                           = 12;   // TUNE -12 .. +12 semitones
+const char kFileBackupFolder[]                      = "System/Backup";
+
+// ATTACK / DECAY of the synth AD envelope (ms, round values)
+const uint16_t kSynthTimeMs[]                       = {0, 1, 2, 3, 5, 7, 10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90, 100, 120, 150, 170, 200,
+                                                       250, 300, 350, 400, 450, 500, 600, 700, 800, 900, 1000, 1200, 1500, 1700, 2000, 2500, 3000, 3500, 4000, 5000};
+const uint8_t kSynthMaxAttack                       = 36;   // 2000 ms (0 = OFF)
+const uint8_t kSynthMinDecay                        = 1;    // 1 ms
+const uint8_t kSynthMaxDecay                        = 41;   // 5000 ms
+const uint8_t kSynthDefaultAttack                   = 0;
+const uint8_t kSynthDefaultDecay                    = 23;   // 300 ms
+
+// SONG, melodic synth: per beat NOTE / SLIDE · GATE / ACCENT · ARP TYPE / CHORD · ARP RATE / RANGE
+const char kSynthArpName[5][11]                     = {"       OFF", "        UP", "      DOWN", "   UP-DOWN", "    RANDOM"};
+const char kSynthChordName[6][11]                   = {"       MAJ", "       MIN", "       OCT", "       5TH", "      SUS4", "      MIN7"};
+const uint8_t kSynthArpRate[5]                      = {2, 3, 4, 6, 8};
+const uint8_t kSynthGateMax                         = 19;   // GATE = 5 % * (index + 1)
+const uint8_t kSynthDefaultGate                     = 9;    // 50 %
+const int8_t kSynthChordSemis[6][4]                 = {{0, 4, 7, -1}, {0, 3, 7, -1}, {0, 12, -1, -1}, {0, 7, -1, -1}, {0, 5, 7, -1}, {0, 3, 7, 10}};
+const float kSynthSlideMs                           = 60.0f;    // SLIDE: fixed glide into the next note
+const float kSynthLevelCoef                         = 0.70f;    // synth voice level next to the sample layers
+
+// One note request of SYNTH A / B, built by synth_trigger() (sequencer, pads, MIDI) and taken by the
+// audio interrupt (ControllerAudio.cpp). All values are plain numbers, read once per note.
+struct SynthNote {
+    uint8_t engine;                                 // 0 .. 9, kSynthEngineLibrary order
+    float p[4];                                     // A-D as the panel: PCT 0..1, BIPCT -0.5..0.5, WAVE index, RATIO value, CENT value
+    float level;                                    // linear: fill / beat level x master x ACCENT (LEVEL itself is applied live)
+    float attackMs;
+    float decayMs;
+    float noteLog2Hz;                               // log2 of the base note in Hz (the PITCH LFO is applied live)
+    uint32_t gateSamples;                           // note length; 0 = no gate (the AD envelope alone)
+    uint32_t stepSamples;                           // ARP step length; 0 = one note
+    uint8_t arpCount;                               // notes in the beat (1 = no arpeggio)
+    int8_t arpSemis[8];                             // semitones above the base note, in play order
+    bool slide;                                     // the last note glides into the next beat (no new attack there)
+    uint32_t holdSamples;                           // SLIDE: the last note holds this long at most (beat + 100 ms), waiting for the next one
+    float pAdd[4];                                  // ACCENT boost of A-D (kept on the continuous values)
+    float jitter;                                   // -1 .. 1, drawn at the hit: JITTER of the continuous LFOs
+};
+
+// A-D values that follow their LFO continuously (bit k = param k); the others are read at the hit
+// (lists, the RATIO steps, the drum hit shapes, PLUCK BRIGHT / NOISE). kSynthEngineLibrary order.
+const uint8_t kSynthContinuousMask[10]              = {0x00, 0x00, 0x00, 0x00, 0x00,     // KICK SNARE TOM HAT CLAP
+                                                       0x0E, 0x0E, 0x0A, 0x0F, 0x05};    // ANALOG FM AM FOLD PLUCK
 const uint16_t kBeatMicroLibrarySize                = 16 + 1;
 
 const uint8_t kInitialSongBank                      = 0;
 
 const bool kInitialLayerMute                        = false;
 const bool kInitialLayerFill                        = true;
-const bool kInitialLayerStyle                       = true;
+const bool kInitialLayerStyle                       = false;
+const bool kLayerLfoAlways                          = true;   // LFO / PROB on every hit (was gated by STYLE; the old non-LFO path stays as the else branch)  // `style` is the SOLO flag now (STYLE key -> SOLO, not saved)
 
 const bool kInitialLayerNormalize                   = true;
 
@@ -6356,8 +8262,8 @@ const struct FrequencyData kFrequencyDataLibrary[] = {
 
 struct InstData {
     char num[4 + 1]                                 = "----";
-    char fileName[kFileNameSize + 10]               = "";  // Data/InstName.ins
-    char folderName[kFileNameSize + 10]             = "";
+    char fileName[kFileNameSize + 20]               = "";  // System/Data/InstName.ins (12 + 32 + 4 + 1)
+    char folderName[kFileNameSize + 10]             = "";  // Sample/InstName/ (7 + 32 + 1 + 1)
     char nameLong[kFileNameSize + 1]                = "";
     char nameShortL[12 + 1]                         = "------------";
     char nameShortR[10 + 1]                         = "----------";
@@ -6451,7 +8357,7 @@ const uint8_t kFillTimeLibrarySize                  = 3;
 const uint8_t kFillLevelLibrarySize                 = 6;
 
 const uint8_t kMinFillType                          = 0;
-const uint8_t kMaxFillType                          = 6;
+const uint8_t kMaxFillType                          = 7;
 
 const uint8_t kMinFillPattern                       = 0;
 const uint8_t kMaxFillPattern                       = 7;
@@ -6468,13 +8374,30 @@ struct FillCopyData {
     int8_t pattern;
     int8_t time;
     int8_t level;
+    uint8_t beatLevel;                              // LEVEL 0-100 % of the copied beat
+    bool synth = false;                             // copied from a melodic synth layer: its NOTE / GATE / ARP below
+    uint8_t synthNote = 0;
+    uint16_t synthArp = 0;
+    int8_t tune = 0;                                // TUNE of the copied beat
 };
 
 struct FillTypeData {
     char nameLong[11];
 };
 
-const struct FillTypeData kFillTypeDataLibrary[7] = {
+// Fill types (file format 2, UI_REDESIGN.md "SONG"). OFF (type 0, the default of a new beat) is one hit without a fill:
+// PATTERN and TIMING are unused. BASIC starts at BASIC_2. Every beat has a LEVEL 0-100 % in 10 % steps (0 = muted):
+// the level of an OFF hit, the scale of every fill step otherwise (Beat::getLevel).
+const uint8_t kFillTypeOff                          = 0;
+const uint8_t kFillTypeBasic                        = 1;
+const uint8_t kFillBasicPatternCount                = 5;    // BASIC_2, BASIC_3, BASIC_4, BASIC_6, BASIC_8
+const uint8_t kFillBasicPattern4                    = 2;    // BASIC_4 (long ADD beat presets)
+const uint8_t kFillBasicPattern8                    = 4;    // BASIC_8 (long ADD beat presets)
+const uint8_t kBeatLevelMax                         = 100;
+const uint8_t kBeatLevelStep                        = 10;   // LEVEL moves in 10 % steps (0, 10 .. 100)
+
+const struct FillTypeData kFillTypeDataLibrary[8] = {
+    {"       OFF"},
     {"     BASIC"},
     {"      WAVE"},
     {"    TRAP-A"},
@@ -6493,15 +8416,20 @@ struct FillPatternData {
     float timeLibrary[kBeatMicroLibrarySize];
 };
 
-const struct FillPatternData kFillPatternDataLibrary[7][8] = {
-    // BASIC
+const struct FillPatternData kFillPatternDataLibrary[8][8] = {
+    // OFF: one hit, no pattern (its level is the beat LEVEL); entry 0 only
     {
-     // 10000000
-     {"      FLAT", 1, 1, 100, 100, {0.000000}},
-     // 10000000
-     {"     GHOST", 1, 1, 100, 100, {0.000000}},
-     // 10000000
-     {"     MUTED", 1, 1, 100, 100, {0.000000}},
+     {"         -", 1, 1, 100, 100, {0.000000}},
+     {"         -", 1, 1, 100, 100, {0.000000}},
+     {"         -", 1, 1, 100, 100, {0.000000}},
+     {"         -", 1, 1, 100, 100, {0.000000}},
+     {"         -", 1, 1, 100, 100, {0.000000}},
+     {"         -", 1, 1, 100, 100, {0.000000}},
+     {"         -", 1, 1, 100, 100, {0.000000}},
+     {"         -", 1, 1, 100, 100, {0.000000}}},
+
+    // BASIC (entries 5-7 are not reachable: kFillBasicPatternCount)
+    {
      // 10001000
      {"   BASIC_2", 2, 1, 40, 100, {0.000000, 0.500000, 1.000000}},
      // 1000 1000 1000
@@ -6511,8 +8439,11 @@ const struct FillPatternData kFillPatternDataLibrary[7][8] = {
      // 1010 1010 1010
      {"   BASIC_6", 6, 3, 40, 100, {0.000000, 0.166666, 0.333333, 0.500000, 0.666666, 0.833333, 1.000000}},
      // 10101010 10101010
+     {"   BASIC_8", 8, 4, 40, 100, {0.000000, 0.125000, 0.250000, 0.375000, 0.500000, 0.625000, 0.750000, 0.875000, 1.000000}},
+     {"   BASIC_8", 8, 4, 40, 100, {0.000000, 0.125000, 0.250000, 0.375000, 0.500000, 0.625000, 0.750000, 0.875000, 1.000000}},
+     {"   BASIC_8", 8, 4, 40, 100, {0.000000, 0.125000, 0.250000, 0.375000, 0.500000, 0.625000, 0.750000, 0.875000, 1.000000}},
      {"   BASIC_8", 8, 4, 40, 100, {0.000000, 0.125000, 0.250000, 0.375000, 0.500000, 0.625000, 0.750000, 0.875000, 1.000000}}},
-        
+
      // WAVE
     {
      // 11111111 10101010
@@ -6626,6 +8557,37 @@ const struct FillPatternData kFillPatternDataLibrary[7][8] = {
      {"   SWING_G", 4, 2, 40, 100, {0.000000, 0.062500, 0.125000, 0.875000, 1.000000}},
      // swing H
      {"   SWING_H", 5, 2, 40, 100, {0.000000, 0.333333, 0.666666, 0.750000, 0.875000, 1.000000}}}};
+
+// One hit without a fill (no micro steps)
+inline bool fillIsOff(uint8_t type_) { return type_ == kFillTypeOff; }
+inline uint8_t fillPatternCount(uint8_t type_) {
+    return (type_ == kFillTypeOff) ? 1 : ((type_ == kFillTypeBasic) ? kFillBasicPatternCount : (kMaxFillPattern + 1));
+}
+// Fill fields of a beat read from a project file of format 1 (old bit layout, Beat::LEGACY_*), converted to the
+// format 2 layout. level_ (%) is the beat LEVEL: 100 unless an old one-hit pattern carried a level.
+// Format 1: BASIC .. SWING were 0 .. 6, BASIC patterns FLAT / GHOST / MUTED / BASIC_2 ..
+inline void fillConvertLoaded(uint8_t fileVersion_, uint8_t& type_, uint8_t& pattern_, uint8_t& time_, uint8_t& curve_, uint8_t& level_) {
+    level_ = kBeatLevelMax;
+    if (fileVersion_ >= 2) return;
+    static const uint8_t kOldBasicLevel[3] = {100, 50, 0};          // FLAT, GHOST, MUTED
+    bool basic = false;
+    if (type_ == 0) basic = true;
+    else if (type_ < kMaxFillType) type_ += 1;
+    if (basic) {
+        if (pattern_ <= 2) {
+            level_ = kOldBasicLevel[pattern_];
+            type_ = kFillTypeOff;
+        } else {
+            type_ = kFillTypeBasic;
+            pattern_ -= 3;
+        }
+    }
+    if (type_ == kFillTypeOff) {
+        pattern_ = 0;
+        time_ = 0;
+        curve_ = 0;
+    }
+}
 
 /*
 1/6     {0.000000, 0.166667, 0.333333, 0.500000, 0.666666, 0.833333}
@@ -6781,7 +8743,7 @@ struct BeatFill {
 
                     case 4:  // Random
                         for (i = 0; i < stepSize; i++) {
-                            levelLibrary[i] = clamp((int)(levelLow + (rand() % (uint8_t)levelDiff)), levelLow, levelHigh);
+                            levelLibrary[i] = clamp((int)(levelLow + (rngRand() % (uint8_t)levelDiff)), levelLow, levelHigh);
                             ;
                         }
                         break;
@@ -6824,7 +8786,7 @@ struct BeatFill {
 
                     case 4:  // Random
                         for (i = 0; i < stepSize; i++) {
-                            levelLibrary[i] = clamp((int)(levelLow + (rand() % (uint8_t)levelDiff)), levelLow, levelHigh);
+                            levelLibrary[i] = clamp((int)(levelLow + (rngRand() % (uint8_t)levelDiff)), levelLow, levelHigh);
                             ;
                         }
                         break;
@@ -6873,7 +8835,7 @@ struct BeatFill {
                     case 4:  // Random
                         levelLibrary[0] = levelHigh;
                         for (i = 1; i < stepSize; i++) {
-                            levelLibrary[i] = clamp((int)(levelLow + (rand() % (uint8_t)levelDiff)), levelLow, levelHigh);
+                            levelLibrary[i] = clamp((int)(levelLow + (rngRand() % (uint8_t)levelDiff)), levelLow, levelHigh);
                             ;
                         }
                         break;
@@ -6900,38 +8862,78 @@ struct BeatFill {
 /*----------------------------------------------------------------------------*/
 
 struct Beat {
+    // File format 2 (format 1: LEGACY_* below)
     // [15]     : active
-    // [14:11]  : fillType
-    // [10:8]   : fillPattern
-    // [7:4]    : fillTime
-    // [3:0]    : fillLevel
+    // [14:12]  : fillType (0-7)
+    // [11:9]   : fillPattern (0-7)
+    // [8:7]    : fillTime (0-2)
+    // [6:4]    : fillLevel = velocity curve of a fill (FLAT .. RANDOM, 0-4)
+    // [3:0]    : LEVEL as attenuation in 10 % steps (0 = 100 %, 10 = 0 % muted), so cleared bits mean 100 %
 
     uint16_t data                                   = 0x0000;
     uint8_t fillTarget                              = NULL_FILL_TARGET;
+    uint8_t synthNote                               = kSynthDefaultPitch;       // melodic synth: [5:0] note C2.., [6] slide, [7] accent
     uint16_t startInterval                          = 0;
     uint16_t endInterval                            = 0;
+    uint16_t synthArp                               = kSynthDefaultGate;        // [4:0] gate, [7:5] arp type, [10:8] chord, [13:11] rate, [14] range
+    int8_t tune                                     = 0;                        // SAMPLE / DRUM synth layers: TUNE -12 .. +12 semitones on the layer PITCH
 
     // Bit masks for precise field extraction
 
     static constexpr uint16_t ACTIVE_MASK           = 0x8000;
-    static constexpr uint16_t TYPE_MASK             = 0x7800;                   // Bits 14:11
-    static constexpr uint16_t PATTERN_MASK          = 0x0700;                   // Bits 10:8
-    static constexpr uint16_t TIME_MASK             = 0x00F0;                   // Bits 7:4
-    static constexpr uint16_t LEVEL_MASK            = 0x000F;                   // Bits 3:0
+    static constexpr uint16_t TYPE_MASK             = 0x7000;                   // Bits 14:12
+    static constexpr uint16_t PATTERN_MASK          = 0x0E00;                   // Bits 11:9
+    static constexpr uint16_t TIME_MASK             = 0x0180;                   // Bits 8:7
+    static constexpr uint16_t LEVEL_MASK            = 0x0070;                   // Bits 6:4 (fill velocity curve)
+    static constexpr uint16_t VOLUME_MASK           = 0x000F;                   // Bits 3:0 (LEVEL attenuation)
 
     // Bit shifts for fast field alignment
 
-    static constexpr unsigned TYPE_SHIFT            = 11;
-    static constexpr unsigned PATTERN_SHIFT         = 8;
-    static constexpr unsigned TIME_SHIFT            = 4;
-    static constexpr unsigned LEVEL_SHIFT           = 0;
+    static constexpr unsigned TYPE_SHIFT            = 12;
+    static constexpr unsigned PATTERN_SHIFT         = 9;
+    static constexpr unsigned TIME_SHIFT            = 7;
+    static constexpr unsigned LEVEL_SHIFT           = 4;
+
+    // Project files of format 1: [14:11] type, [10:8] pattern, [7:4] time, [3:0] curve (fillConvertLoaded)
+
+    static constexpr uint16_t LEGACY_TYPE_MASK      = 0x7800;
+    static constexpr uint16_t LEGACY_PATTERN_MASK   = 0x0700;
+    static constexpr uint16_t LEGACY_TIME_MASK      = 0x00F0;
+    static constexpr uint16_t LEGACY_LEVEL_MASK     = 0x000F;
+    static constexpr unsigned LEGACY_TYPE_SHIFT     = 11;
+    static constexpr unsigned LEGACY_PATTERN_SHIFT  = 8;
+    static constexpr unsigned LEGACY_TIME_SHIFT     = 4;
 
     void reset() noexcept {
         data = 0x0000;
         startInterval = 0;
         endInterval = 0;
         fillTarget = NULL_FILL_TARGET;
+        resetSynth();
     }
+
+    // Melodic synth note data (UI_REDESIGN.md: SONG — synth layer)
+    void resetSynth(uint8_t note_ = kSynthDefaultPitch) noexcept {
+        synthNote = note_ & 0x3F;
+        synthArp = kSynthDefaultGate;
+        tune = 0;
+    }
+    uint8_t getNote() const noexcept { return synthNote & 0x3F; }
+    void setNote(uint8_t v_) noexcept { synthNote = (synthNote & 0xC0) | (v_ & 0x3F); }
+    bool getSlide() const noexcept { return (synthNote & 0x40) != 0; }
+    void setSlide(bool v_) noexcept { synthNote = v_ ? (synthNote | 0x40) : (synthNote & ~0x40); }
+    bool getAccent() const noexcept { return (synthNote & 0x80) != 0; }
+    void setAccent(bool v_) noexcept { synthNote = v_ ? (synthNote | 0x80) : (synthNote & ~0x80); }
+    uint8_t getGate() const noexcept { return synthArp & 0x1F; }
+    void setGate(uint8_t v_) noexcept { synthArp = (synthArp & ~0x001F) | (v_ & 0x1F); }
+    uint8_t getArpType() const noexcept { return (synthArp >> 5) & 0x07; }
+    void setArpType(uint8_t v_) noexcept { synthArp = (synthArp & ~0x00E0) | ((v_ & 0x07) << 5); }
+    uint8_t getChord() const noexcept { return (synthArp >> 8) & 0x07; }
+    void setChord(uint8_t v_) noexcept { synthArp = (synthArp & ~0x0700) | ((v_ & 0x07) << 8); }
+    uint8_t getArpRate() const noexcept { return (synthArp >> 11) & 0x07; }
+    void setArpRate(uint8_t v_) noexcept { synthArp = (synthArp & ~0x3800) | ((v_ & 0x07) << 11); }
+    bool getRange() const noexcept { return (synthArp & 0x4000) != 0; }
+    void setRange(bool v_) noexcept { synthArp = v_ ? (synthArp | 0x4000) : (synthArp & ~0x4000); }
 
     // Active bit logic
     void setActive(bool active) noexcept {
@@ -6940,9 +8942,9 @@ struct Beat {
 
     bool getActive() const noexcept { return (data & ACTIVE_MASK) != 0; }
 
-    // Fill group logic (0-15)
+    // Fill type (0-7)
     void setFillType(uint8_t type_) noexcept {
-        data = (data & ~TYPE_MASK) | (static_cast<uint16_t>(type_ & 0x0F) << TYPE_SHIFT);
+        data = (data & ~TYPE_MASK) | (static_cast<uint16_t>(type_ & 0x07) << TYPE_SHIFT);
     }
 
     uint8_t getFillType() const noexcept { return static_cast<uint8_t>((data & TYPE_MASK) >> TYPE_SHIFT); }
@@ -6954,19 +8956,31 @@ struct Beat {
 
     uint8_t getFillPattern() const noexcept { return static_cast<uint8_t>((data & PATTERN_MASK) >> PATTERN_SHIFT); }
 
-    // Timing mode logic (0-15)
+    // Timing mode (0-2)
     void setFillTime(uint8_t mode_) noexcept {
-        data = (data & ~TIME_MASK) | (static_cast<uint16_t>(mode_ & 0x0F) << TIME_SHIFT);
+        data = (data & ~TIME_MASK) | (static_cast<uint16_t>(mode_ & 0x03) << TIME_SHIFT);
     }
 
     uint8_t getFillTime() const noexcept { return static_cast<uint8_t>((data & TIME_MASK) >> TIME_SHIFT); }
 
-    // Level/velocity logic (0-15)
+    // Fill velocity curve (FLAT .. RANDOM, 0-4)
     void setFillLevel(uint8_t mode_) noexcept {
-        data = (data & ~LEVEL_MASK) | (static_cast<uint16_t>(mode_ & 0x0F) << LEVEL_SHIFT);
+        data = (data & ~LEVEL_MASK) | (static_cast<uint16_t>(mode_ & 0x07) << LEVEL_SHIFT);
     }
 
-    uint8_t getFillLevel() const noexcept { return static_cast<uint8_t>(data & LEVEL_MASK); }
+    uint8_t getFillLevel() const noexcept { return static_cast<uint8_t>((data & LEVEL_MASK) >> LEVEL_SHIFT); }
+
+    // LEVEL in % (0-100, 10 % steps; 0 = muted)
+    uint8_t getLevel() const noexcept {
+        const uint8_t att = static_cast<uint8_t>(data & VOLUME_MASK);
+        return (att >= (kBeatLevelMax / kBeatLevelStep)) ? 0 : static_cast<uint8_t>(kBeatLevelMax - (att * kBeatLevelStep));
+    }
+
+    void setLevel(uint8_t level_) noexcept {
+        const uint8_t pct = (level_ > kBeatLevelMax) ? kBeatLevelMax : level_;
+        const uint8_t att = static_cast<uint8_t>((kBeatLevelMax / kBeatLevelStep) - ((pct + (kBeatLevelStep / 2)) / kBeatLevelStep));
+        data = (data & ~VOLUME_MASK) | att;
+    }
 
     // Utility getters and setters
     void setFillTarget(uint8_t target_) noexcept { fillTarget = target_; }
@@ -6983,6 +8997,8 @@ struct Beat {
 
     uint16_t getData() const noexcept { return data; }
 };
+// 10 bytes per beat (10 layers x 5 banks x 64 beats in RAM_D1): the LEVEL fits the 16 data bits (file format 2 layout)
+static_assert(sizeof(Beat) == 12, "Beat grew: check the RAM_D1 budget and the project file layout");  // 12 with TUNE: +12.8 KB
 
 /*----------------------------------------------------------------------------*/
 
@@ -6990,9 +9006,22 @@ struct Bank {
     Beat beatLibrary[kBeatLibrarySize];
     BeatFill beatFillLibrary[kBeatFillLibrarySize];
 
-    int8_t lastActiveBeatNum                        = -1;
-    int8_t playBeatNum                              = -1;
+    int16_t lastActiveBeatNum                       = -1;   // int16: 128 beats (an int8 index + 1 overflows)
+    int16_t playBeatNum                             = -1;
     int8_t playBeatMicroNum                         = -1;
+    uint16_t fillSpanMax                            = 0;    // step length in ticks: a fill ends at its step end; 0 = up to the next beat
+
+    // Where the fill of a beat ends: the next beat, or the end of its step in GRID STEP (fillSpanMax)
+    uint16_t fillEndOf(uint8_t beatNum_) const {
+        const Beat& beat = beatLibrary[beatNum_];
+        const uint16_t start = beat.getStartInterval();
+        const uint16_t end = beat.getEndInterval();
+        if (fillSpanMax > 0) {
+            const uint32_t stepEnd = ((uint32_t)(start / fillSpanMax) + 1) * fillSpanMax;  // the end of the beat's own step
+            if (end > stepEnd) return (uint16_t)stepEnd;
+        }
+        return end;
+    }
 
     int16_t ownerOfFillTarget(uint8_t fillIdx) const {
         for (uint8_t i = 0; i < kBeatLibrarySize; i++) {
@@ -7018,6 +9047,7 @@ struct Bank {
         beat.setStartInterval(startInterval_);
         beat.setEndInterval(endInterval_);
         beat.setFillType(0);
+        beat.resetSynth();
 
         uint8_t oldTarget = beat.getFillTarget();
         if (oldTarget != NULL_FILL_TARGET) {
@@ -7029,32 +9059,48 @@ struct Bank {
         beat.setFillTarget(NULL_FILL_TARGET);
         beat.setFillTime(0);
         beat.setFillLevel(0);
+        beat.setLevel(kBeatLevelMax);  // a new beat plays at 100 % (layerSong_setBeat may set another LEVEL)
     }
 
     void resetBeat(uint8_t beatNum_) {
         Beat& beat = beatLibrary[beatNum_];
         uint8_t oldTarget = beat.getFillTarget();
 
-        beat.setActive(false);
-        beat.setStartInterval(0);
-        beat.setEndInterval(0);
-        beat.setFillType(0);
-
+        // Free the fill slot while the beat is still active: ownerOfFillTarget() only looks at
+        // active beats, so after setActive(false) the owner was never found and every deleted
+        // filled beat leaked one of the 32 slots (fills then fell back to BASIC until power-off).
         if (oldTarget != NULL_FILL_TARGET) {
             if (ownerOfFillTarget(oldTarget) == beatNum_) {
                 beatFillLibrary[oldTarget].reset();
             }
         }
 
+        beat.setActive(false);
+        beat.setStartInterval(0);
+        beat.setEndInterval(0);
+        beat.setFillType(0);
+        beat.resetSynth();
+
         beat.setFillTarget(NULL_FILL_TARGET);
         beat.setFillTime(0);
         beat.setFillLevel(0);
+        beat.setLevel(kBeatLevelMax);
     }
 
     uint8_t setBeatFill(uint8_t beatNum_, uint8_t fillType_, uint8_t fillPattern_, uint8_t fillTime_, uint8_t fillLevel_) {
         Beat& beat = beatLibrary[beatNum_];
 
-        if ((fillType_ == 0) && (fillPattern_ <= 2)) {
+        // The fields are 4 bits wide in a project file: a value outside the tables (damaged or
+        // foreign file) would index past kFillPatternDataLibrary and overrun the micro beats.
+        // OFF has no pattern / timing / curve; a damaged value becomes OFF (the beat LEVEL is not touched).
+        if ((fillType_ > kMaxFillType) || (fillPattern_ >= fillPatternCount(fillType_)) || (fillTime_ > kMaxFillTime) || (fillLevel_ > kMaxFillLevel) || fillIsOff(fillType_)) {
+            fillType_ = kFillTypeOff;
+            fillPattern_ = 0;
+            fillTime_ = 0;
+            fillLevel_ = 0;
+        }
+
+        if (fillIsOff(fillType_)) {
             uint8_t oldTarget = beat.getFillTarget();
             if (oldTarget != NULL_FILL_TARGET) {
                 if (ownerOfFillTarget(oldTarget) == beatNum_) {
@@ -7095,7 +9141,7 @@ struct Bank {
         beat.setFillLevel(fillLevel_);
 
         // Initialize/refresh beatFill micro pattern
-        beatFillLibrary[fillTarget_].set(beat.getStartInterval(), beat.getEndInterval(), fillType_, fillPattern_, fillTime_, fillLevel_);
+        beatFillLibrary[fillTarget_].set(beat.getStartInterval(), fillEndOf(beatNum_), fillType_, fillPattern_, fillTime_, fillLevel_);
         return fillTarget_;
     }
 
@@ -7136,6 +9182,35 @@ struct Layer {
     uint8_t end                                     = kInitialLayerEnd;
     uint8_t timing                                  = kInitialLayerTiming;
     uint8_t probability                             = kInitialLayerProbability;
+    uint8_t attack                                  = kInitialLayerAttack;
+    uint8_t decay                                   = kInitialLayerDecay;
+    uint8_t humanize                                = kInitialLayerHumanize;
+    uint8_t sendReverb                              = kInitialLayerSend;
+    uint8_t sendFilter1                             = kInitialLayerSend;
+    uint8_t sendFilter2                             = kInitialLayerSend;
+    uint8_t sendEffect1                             = kInitialLayerSend;
+    uint8_t sendEffect2                             = kInitialLayerSend;
+    uint8_t songMode                                = 0;    // SONG TYPE: 0 = FINE, 1 = STEP (view / key behavior only)
+    uint8_t songLoop                                = 0;    // SONG LOOP in steps (beats); 0 = the whole song (no UI since 2026-11-27: stays 0)
+    uint8_t swing                                   = 0;    // SONG SWING of the layer: 0 = RHYTHM SWING, else 50 - 75 % (2026-11-27)
+    int16_t songShift                               = 0;    // SHIFT in kSongShiftUnit ticks: rotates the layer inside its loop
+
+    // SAMPLE or SYNTH layer (LayerSource; layerDefaultSource() by position, file layer byte 70 from format 2)
+    uint8_t source                                  = LAYER_SAMPLE;
+    // SYNTH (used while source is LAYER_SYNTH, kept otherwise; sound in ControllerAudio.cpp)
+    uint8_t synthKind                               = SYNTH_DRUM;
+    uint8_t synthEngine[kSynthKindCount]            = {0, 0};   // engine per kind (0..4)
+    uint8_t synthParam[kSynthEngineTotal][4]        = {{60, 30, 20, 0}, {50, 60, 60, 20}, {40, 40, 10, 0}, {60, 70, 30, 0}, {40, 60, 40, 0},
+                                                       {0, 0, 0, 10}, {2, 40, 0, 50}, {6, 50, 3, 0}, {40, 50, 0, 50}, {40, 60, 20, 20}};  // = kSynthEngineLibrary defaults
+    uint8_t synthPitch                              = kSynthDefaultPitch;
+    uint8_t synthAttack                             = kSynthDefaultAttack;
+    uint8_t synthDecay                              = kSynthDefaultDecay;
+    // LFOs of the synth values, their own (2026-11-27, user: "keep them when switching SAMPLE / SYNTH"): A-D per engine
+    // (they follow synthParam), PITCH / ATTACK / DECAY apart from the sample's lfoPitch / lfoAttack / lfoDecay
+    uint8_t lfoSynth[kSynthEngineTotal][4]          = {};
+    uint8_t lfoSynthPitch                           = kInitialLayerLfo;
+    uint8_t lfoSynthAttack                          = kInitialLayerLfo;
+    uint8_t lfoSynthDecay                           = kInitialLayerLfo;
 
     uint8_t lfoLevel                                = kInitialLayerLfo;
     uint8_t lfoPitch                                = kInitialLayerLfo;
@@ -7145,6 +9220,14 @@ struct Layer {
     uint8_t lfoEnd                                  = kInitialLayerLfo;
     uint8_t lfoTiming                               = kInitialLayerLfo;
     uint8_t lfoProbability                          = kInitialLayerLfo;
+    uint8_t lfoAttack                               = kInitialLayerLfo;
+    uint8_t lfoDecay                                = kInitialLayerLfo;
+    uint8_t lfoHumanize                             = kInitialLayerLfo;
+    uint8_t lfoReverb                               = kInitialLayerLfo;
+    uint8_t lfoFilter1                              = kInitialLayerLfo;
+    uint8_t lfoFilter2                              = kInitialLayerLfo;
+    uint8_t lfoEffect1                              = kInitialLayerLfo;
+    uint8_t lfoEffect2                              = kInitialLayerLfo;
 
     uint8_t eq                                      = kInitialLayerEq;
     uint8_t filter                                  = kInitialLayerFilter;
@@ -7204,11 +9287,27 @@ struct LfoCopy {
     uint8_t type                                    = kInitialLfoType;
     uint8_t rate                                    = kInitialLfoRate;
     uint8_t phase                                   = kInitialLfoPhase;
+    uint8_t invert                                  = kInitialLfoInvert;
     uint8_t depth                                   = kInitialLfoDepth;
+    uint8_t shape                                   = kInitialLfoShape;
+    uint8_t jitter                                  = kInitialLfoJitter;
 };
 
 struct LayerInstCopy {
     bool copyActive                                 = false;
+
+    // SYNTH A / B (pasted only onto a synth layer)
+    bool synthValid                                 = false;
+    uint8_t synthKind                               = SYNTH_DRUM;
+    uint8_t synthEngine[kSynthKindCount]            = {0, 0};
+    uint8_t synthParam[kSynthEngineTotal][4]        = {};
+    uint8_t synthPitch                              = kSynthDefaultPitch;
+    uint8_t synthAttack                             = kSynthDefaultAttack;
+    uint8_t synthDecay                              = kSynthDefaultDecay;
+    uint8_t lfoSynth[kSynthEngineTotal][4]          = {};
+    uint8_t lfoSynthPitch                           = 0;
+    uint8_t lfoSynthAttack                          = 0;
+    uint8_t lfoSynthDecay                           = 0;
 
     int16_t inst                                    = -1;
     int16_t sample                                  = -1;
@@ -7221,6 +9320,14 @@ struct LayerInstCopy {
     uint8_t end                                     = kInitialLayerEnd;
     uint8_t timing                                  = kInitialLayerTiming;
     uint8_t probability                             = kInitialLayerProbability;
+    uint8_t attack                                  = kInitialLayerAttack;
+    uint8_t decay                                   = kInitialLayerDecay;
+    uint8_t humanize                                = kInitialLayerHumanize;
+    uint8_t sendReverb                              = kInitialLayerSend;
+    uint8_t sendFilter1                             = kInitialLayerSend;
+    uint8_t sendFilter2                             = kInitialLayerSend;
+    uint8_t sendEffect1                             = kInitialLayerSend;
+    uint8_t sendEffect2                             = kInitialLayerSend;
 
     uint8_t lfoLevel                                = kInitialLayerLfo;
     uint8_t lfoPitch                                = kInitialLayerLfo;
@@ -7230,6 +9337,14 @@ struct LayerInstCopy {
     uint8_t lfoEnd                                  = kInitialLayerLfo;
     uint8_t lfoTiming                               = kInitialLayerLfo;
     uint8_t lfoProbability                          = kInitialLayerLfo;
+    uint8_t lfoAttack                               = kInitialLayerLfo;
+    uint8_t lfoDecay                                = kInitialLayerLfo;
+    uint8_t lfoHumanize                             = kInitialLayerLfo;
+    uint8_t lfoReverb                               = kInitialLayerLfo;
+    uint8_t lfoFilter1                              = kInitialLayerLfo;
+    uint8_t lfoFilter2                              = kInitialLayerLfo;
+    uint8_t lfoEffect1                              = kInitialLayerLfo;
+    uint8_t lfoEffect2                              = kInitialLayerLfo;
 
     bool eq                                         = true;
     bool filter                                     = true;
@@ -7244,7 +9359,7 @@ struct LayerInstCopy {
 struct LayerSongCopy {
     bool copyActive                                 = false;
 
-    int8_t lastActiveBeatNum                        = -1;
+    int16_t lastActiveBeatNum                       = -1;
     Beat beatLibrary[kBeatLibrarySize];
 };
 
@@ -7266,6 +9381,17 @@ struct MetroPlayData {
     float volumeMultiplier;
 
     MixerInMode mixerInMode;
+
+    float position;                                 // read position (PITCH: not one sample per sample)
+
+    // a click retriggered while the last one still sounds: the old one fades out over 32 samples next to the new one
+    // (the read position jumped back to 0 mid-waveform; 2026-11-27)
+    bool tailActive;
+    uint8_t tailSample;
+    bool tailBar;
+    float tailPos;
+    float tailVol;
+    float tailGain;
 };
 
 struct LfoPlayData {
@@ -7283,7 +9409,9 @@ struct BeatPlayData {
     float volumeMultiplier;
     uint32_t resolutionCoef;
 
-    float counter;
+    // read position. double: a float position past 2^17 samples rounds every PITCH step to its spacing
+    // (0.016 at 200 000, 0.031 at 400 000 samples), so the pitch was off by up to ~30 cents and moved during the sample
+    double counter;
     uint32_t counterMax;
     uint32_t counterStart;
     uint32_t counterEnd;
@@ -7301,6 +9429,41 @@ struct BeatPlayData {
     uint8_t directionPhase;
 
     MixerInMode mixerInMode;
+
+    uint32_t delaySamples;                          // HUMANIZE: silent samples before the hit starts
+    double envPos;                                  // ATTACK / DECAY: sample frames travelled so far (pitch independent; double as counter)
+    float envTotal;                                 // frames of the whole hit (START .. END, both ways for PING / PONG)
+    float envAttackInv;                             // 1 / ATTACK length in frames (0 = OFF)
+    float envDecayLen;                              // DECAY length in frames (0 = OFF)
+    float envDecayInv;
+
+    // Continuous LFO (read every audio block): volumeMultiplier holds everything but LEVEL, which the
+    // audio path applies live (LEVEL + its LFO); PITCH = pitchHit + its LFO; the sends are read live.
+    uint8_t pitchHit;                               // PITCH index at the hit (0 .. 150, ratio 0.50 + 0.01 x index)
+    float rate;                                     // sector rate (SampleSector::rate, set at every hit): increment = PITCH ratio x rate
+    float tune;                                     // beat TUNE as a ratio (2^(semitones / 12), set at every hit); PITCH x TUNE capped at x 2
+    float jitter;                                   // -1 .. 1, drawn at the hit: JITTER of the continuous LFOs
+    bool fresh;                                     // first block of the hit: the level smoothing starts at its target
+    float startFade;                                // 0 .. 1 over the first 64 output samples of a hit that starts inside the
+                                                    // waveform (START > 0, reverse / PONG), 1 otherwise (2026-11-27)
+
+    // END FADE: starts 50 output samples before the end the hit runs to (direction 0 / 3: END, 1 / 2: START) at the
+    // current increment, inside START .. END (a hit shorter than the fade fades from its first frame; the uint32 used to
+    // wrap there and the hit then ended without a fade). Set at the hit and every block while a PITCH LFO moves the
+    // increment (a fade set for the hit's pitch was cut short when the LFO raised it). 2026-11-27.
+    // a hit shorter than the 50-step fade steps through the table faster, so it still ends at 0 (2026-11-27)
+    uint8_t fadeStep;
+    uint8_t fadeStepOf() const { return (fadeStep > 0) ? fadeStep : 1; }
+    void setFadeStart() {
+        const uint32_t span = (uint32_t)(50.0f * increment);
+        const float outLen = (float)(counterEnd - counterStart) / ((increment > 0.01f) ? increment : 0.01f);  // output samples of the last run
+        fadeStep = (outLen >= 50.0f) ? 1 : (uint8_t)fminf(ceilf(50.0f / fmaxf(outLen, 1.0f)), 49.0f);
+        if ((directionMode == 0) || (directionMode == 3)) {
+            counterFadeStart = (counterEnd > (counterStart + span)) ? (counterEnd - span) : counterStart;
+        } else {
+            counterFadeStart = ((counterStart + span) < counterEnd) ? (counterStart + span) : ((counterEnd > 0) ? (counterEnd - 1) : 0);
+        }
+    }
 };
 
 struct LayerPlayData {

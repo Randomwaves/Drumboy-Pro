@@ -211,7 +211,47 @@ typedef enum {
     FW_ERROR_SIZE                                   = 0x04,
     FW_ERROR_CRC                                    = 0x05,
     FW_ERROR_VERIFY                                 = 0x06,
+    FW_ERROR_READ                                   = 0x07,  // SD read failed (nothing erased, file kept)
+    FW_ERROR_IMAGE                                  = 0x08,  // vector table does not fit an application
+    FW_ERROR_ERASE                                  = 0x09,
+    FW_ERROR_WRITE                                  = 0x0A,
+    FW_SAME                                         = 0x0B,  // the installed application is already this file
+    FW_NONE                                         = 0x0C,  // no update file on the card
 } FwResult;
+
+// Update file (format of the 2026-07-27 bootloader, kept so every released file still works):
+// [0..23] kFwHeaderTitle, [24..25] major, [26..27] minor, [28..31] payload size, [32..35] CRC-32, [36..] payload.
+struct FwHeader {
+    uint16_t versionMajor = 0;
+    uint16_t versionMinor = 0;
+    uint32_t firmwareSize = 0;
+    uint32_t crc = 0;
+};
+
+const char kFwFilePattern[]                         = "Drumboy_Pro_Fw?*.bin";
+const char kFwHeaderTitle[]                         = "RW_DRUMBOY_PRO_FIRMWARE ";
+const uint32_t kFwHeaderSize                        = 36;
+const char kFwArchiveFolder[]                       = "System/Firmware";
+const char kFwJobFile[]                             = "System/fwupdate.job";  // exists while the flash is being rewritten
+const uint32_t kFlashAppEnd                         = 0x08100000;              // end of bank 1 (sectors 1-7)
+const uint32_t kFlashAppSize                        = kFlashAppEnd - FLASH_FIRMWARE_ADDRESS;
+const uint32_t kFlashWordBytes                      = 32;                      // STM32H723 programming unit
+const uint8_t kFwProgramAttempts                    = 2;
+
+// Bootloader record at the end of sector 0 (linker region BOOTINFO): the application can read the bootloader version
+// there; shipped bootloaders up to 2026-07-27 have no record (0xFF, erased flash).
+#define BOOT_INFO_ADDRESS                           0x0801FFE0
+struct BootInfo {
+    char magic[8];                                   // "RWBOOT"
+    uint16_t versionMajor;
+    uint16_t versionMinor;
+    uint8_t board;                                   // pin map the bootloader was built for (9 = Ver 09)
+    uint8_t reserved[19];
+};
+static_assert(sizeof(BootInfo) == 32, "one flash word");
+const uint16_t kBootVersionMajor                    = 2;
+const uint16_t kBootVersionMinor                    = 0;
+const uint8_t kBootBoard                            = 9;
 
 ////////////////////////////////////////////////////////////////////////////////
 /* Crc Constants ---------------------------------------------------------------*/

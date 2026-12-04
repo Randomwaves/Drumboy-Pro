@@ -8,8 +8,8 @@
 #include "Font_07x09.h"
 #include "Font_10x14.h"
 #include "Font_14x18.h"
-#include "Global.h"
 #include "Icon.h"
+#include "LcdTypes.h"
 #include "NT35510.h"
 #include "main.h"
 #include "string.h"
@@ -49,6 +49,11 @@ class Lcd {
         LCD_DATA_GPIO_Port->ODR = data;
         LCD_WR_GPIO_Port->BSRR = (uint32_t)LCD_WR_Pin << 16U;           // Low
         LCD_WR_GPIO_Port->BSRR = (uint32_t)LCD_WR_Pin;                  // High
+    }
+
+    ALWAYSINLINE void writeRegister(uint16_t command, uint16_t data) {
+        writeCommand(command);
+        writeData(data);
     }
 
     /* Private Helper Functions ---------------------------------- */
@@ -108,6 +113,14 @@ class Lcd {
     void drawTriangle(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2, uint16_t x3, uint16_t y3);
     void fillTriangle(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2, uint16_t x3, uint16_t y3);
 
+    /* Fast Panel Primitives ------------------------------------- */
+
+    void drawVSpan(uint16_t x, int16_t y0, int16_t y1);                 // Vertical segment between two y (inclusive, any order)
+    void drawCurve(const int16_t* ys, uint16_t x0, uint16_t n);         // 1 px curve drawn column-wise (one VLine per column)
+    void drawDottedHLine(uint16_t x, uint16_t y, uint16_t l, uint8_t step);
+    void drawDottedVLine(uint16_t x, uint16_t y, uint16_t l, uint8_t step);
+    void drawColumn(uint16_t x, uint16_t y, const RGB16Color* colors, uint16_t n);  // n pixels of given colors, top to bottom
+
     /* Primitive Clear Functions --------------------------------- */
 
     void clearHLine(uint16_t x, uint16_t y, uint16_t l);
@@ -126,7 +139,7 @@ class Lcd {
 
     /* Startup Alert Functions ----------------------------------- */
 
-    void drawInitSdAlert(SdResult result);
+    void drawInitSdAlert(const char* text, bool noCard);         // text from the product (SD result codes differ)
     void drawInitSdReadAlert();
     void clearInitSdAlert();
 

@@ -101,7 +101,23 @@ void HAL_SD_MspInit(SD_HandleTypeDef* sdHandle)
     HAL_NVIC_SetPriority(SDMMC2_IRQn, 0, 0);
     HAL_NVIC_EnableIRQ(SDMMC2_IRQn);
   /* USER CODE BEGIN SDMMC2_MspInit 1 */
-
+    /* Pins again, kept in this user section so a CubeMX regeneration keeps them (2026-11-27): CMD and D0-D3 with the
+       internal pull-ups the SD specification asks for (harmless next to external ones), all lines at MEDIUM speed:
+       VERY_HIGH edges ring on CK at the 3.75 MHz card clock and some cards take the ringing as extra clocks. */
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_MEDIUM;
+    GPIO_InitStruct.Alternate = GPIO_AF11_SDMMC2;
+    GPIO_InitStruct.Pin = GPIO_PIN_6;  // CK: no pull-up
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
+    GPIO_InitStruct.Pin = GPIO_PIN_7;  // CMD
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+    HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
+    GPIO_InitStruct.Pin = GPIO_PIN_9 | GPIO_PIN_10;  // D0, D1
+    HAL_GPIO_Init(GPIOG, &GPIO_InitStruct);
+    GPIO_InitStruct.Pin = GPIO_PIN_11 | GPIO_PIN_12;  // D2, D3
+    GPIO_InitStruct.Alternate = GPIO_AF10_SDMMC2;
+    HAL_GPIO_Init(GPIOG, &GPIO_InitStruct);
   /* USER CODE END SDMMC2_MspInit 1 */
   }
 }
@@ -138,6 +154,34 @@ void HAL_SD_MspDeInit(SD_HandleTypeDef* sdHandle)
 }
 
 /* USER CODE BEGIN 1 */
+
+/* Same setup as MX_SDMMC2_SD_Init, but returns the HAL status instead of calling Error_Handler, so a card
+   that is detected but does not answer can be reported and retried (Controller::sd_initialize). */
+HAL_StatusTypeDef MX_SDMMC2_SD_TryInit(void)
+{
+  hsd2.Instance = SDMMC2;
+  hsd2.Init.ClockEdge = SDMMC_CLOCK_EDGE_RISING;
+  hsd2.Init.ClockPowerSave = SDMMC_CLOCK_POWER_SAVE_DISABLE;
+  hsd2.Init.BusWide = SDMMC_BUS_WIDE_4B;
+  hsd2.Init.HardwareFlowControl = SDMMC_HARDWARE_FLOW_CONTROL_DISABLE;
+  hsd2.Init.ClockDiv = 32;
+  return HAL_SD_Init(&hsd2);
+}
+
+/* TryInit with retries (2026-11-27): after settle_ms (contacts and card supply settle after an insertion) up to 3
+   attempts; between them the peripheral is reset (HAL_SD_DeInit powers the card bus off) and given 50 ms. */
+HAL_StatusTypeDef MX_SDMMC2_SD_TryInitRetry(uint32_t settle_ms)
+{
+  if (settle_ms) HAL_Delay(settle_ms);
+  for (uint8_t attempt = 0; attempt < 3; attempt++)
+  {
+    if (MX_SDMMC2_SD_TryInit() == HAL_OK) return HAL_OK;
+    HAL_SD_DeInit(&hsd2);
+    HAL_Delay(50);
+  }
+  return HAL_ERROR;
+}
+
 
 /* USER CODE END 1 */
 

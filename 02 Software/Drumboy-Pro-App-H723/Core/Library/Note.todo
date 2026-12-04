@@ -122,7 +122,7 @@ DrumBoy:
 ✔ Fill Encoder Function @done (11/1/2025, 11:57:22 AM)
 ✔ Fill Graph Display -> flat / half / muted -> do not redraw @done (11/1/2025, 11:57:27 AM)
 ✔ Bank / Encoder -> Led Highlight @done (11/1/2025, 2:01:19 PM)
-✔ Song Play Beat -> Left Noise (Lfo ile daha belirgin) @done (11/2/2025, 12:54:48 PM)
+✔ Song Play Beat -> Left Noise (more noticeable with Lfo) @done (11/2/2025, 12:54:48 PM)
 ✔ Optimize fill algorithm @done (11/2/2025, 2:12:38 PM)
 ✔ Load & Save fill update @done (11/2/2025, 2:12:40 PM)
 ✔ generateBeat -> do not change selectedBeat @done (11/3/2025, 10:16:10 PM)

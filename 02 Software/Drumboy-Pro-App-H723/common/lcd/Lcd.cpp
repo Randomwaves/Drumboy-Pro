@@ -1,5 +1,9 @@
 #include "Lcd.h"
 
+#include <utility>
+
+using std::swap;
+
 Lcd::Lcd(LcdRotation rotation_, RGB16Color foreColor_, RGB16Color backColor_, LcdFont font_)
     : rotation(rotation_),
       foreColor(foreColor_),
@@ -1045,11 +1049,114 @@ void Lcd::drawLine(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
     }
 }
 
+void Lcd::drawVSpan(uint16_t x, int16_t y0, int16_t y1) {
+    /// @brief Draws a vertical segment between two y coordinates (inclusive, any order).
+
+    if (y0 > y1) {
+        int16_t t = y0;
+        y0 = y1;
+        y1 = t;
+    }
+    if (y1 < 0) return;
+    if (y0 < 0) y0 = 0;
+    drawVLine(x, (uint16_t)y0, (int16_t)(y1 - y0 + 1));
+}
+
+void Lcd::drawCurve(const int16_t* ys, uint16_t x0, uint16_t n) {
+    /// @brief Draws a 1 px curve column by column: each column gets a single vertical span
+    /// from the previous column's y (exclusive) to its own y, so the result matches a
+    /// connected polyline while costing one address-window setup per column instead of
+    /// one per pixel (drawLine -> drawPixel). Erase by drawing the same ys in BLACK.
+
+    if ((ys == nullptr) || (n == 0)) return;
+
+    drawVSpan(x0, ys[0], ys[0]);
+    for (uint16_t i = 1; i < n; i++) {
+        int16_t a = ys[i - 1];
+        int16_t b = ys[i];
+        if (b > a) {
+            drawVSpan(x0 + i, a + 1, b);
+        } else if (b < a) {
+            drawVSpan(x0 + i, b, a - 1);
+        } else {
+            drawVSpan(x0 + i, b, b);
+        }
+    }
+}
+
+void Lcd::drawColumn(uint16_t x, uint16_t y, const RGB16Color* colors, uint16_t n) {
+    /// @brief Writes n pixels of individual colors into one column (x, y .. y + n - 1): one address
+    /// window, then a straight pixel stream. Used by the panels to rewrite only changed rows.
+
+    if ((colors == nullptr) || (n == 0) || (x >= width) || (y >= height)) return;
+    if ((y + n) > height) n = height - y;
+
+    setAddressWindow(x, y, x, y + n - 1);
+
+    LCD_CS_LOW;
+    LCD_RS_DATA;
+    volatile uint32_t* dataReg = &(LCD_DATA_GPIO_Port->ODR);
+    volatile uint32_t* wrReg = &(LCD_WR_GPIO_Port->BSRR);
+    const uint32_t wrSet = LCD_WR_Pin;
+    const uint32_t wrReset = LCD_WR_Pin << 16U;
+    for (uint16_t i = 0; i < n; i++) {
+        *dataReg = colors[i];
+        *wrReg = wrReset;
+        *wrReg = wrSet;
+    }
+    LCD_CS_HIGH;
+}
+
+void Lcd::drawDottedHLine(uint16_t x, uint16_t y, uint16_t l, uint8_t step) {
+    /// @brief Draws a dotted horizontal line (one pixel every `step` px) in foreground color.
+    /// Pixels between dots are left untouched. The row window is set once; each further dot
+    /// only rewrites the column start (4 bus writes + memory write) instead of a full window.
+
+    if ((step == 0) || (l == 0) || (x >= width) || (y >= height)) return;
+    if ((x + l) > width) l = width - x;
+
+    setAddressWindow(x, y, x + l - 1, y);
+
+    LCD_CS_LOW;
+    writeData(foreColor);
+    for (uint16_t i = step; i < l; i += step) {
+        uint16_t px = x + i;
+        writeRegister(LCD_SET_COLUMN_ADDRESS_0, px >> 8);
+        writeRegister(LCD_SET_COLUMN_ADDRESS_1, px & 0xFF);
+        writeCommand(LCD_WRITE_MEMORY_START);
+        writeData(foreColor);
+    }
+    LCD_CS_HIGH;
+}
+
+void Lcd::drawDottedVLine(uint16_t x, uint16_t y, uint16_t l, uint8_t step) {
+    /// @brief Draws a dotted vertical line (one pixel every `step` px) in foreground color.
+    /// Same approach as drawDottedHLine: column window fixed, only row start rewritten per dot.
+
+    if ((step == 0) || (l == 0) || (x >= width) || (y >= height)) return;
+    if ((y + l) > height) l = height - y;
+
+    setAddressWindow(x, y, x, y + l - 1);
+
+    LCD_CS_LOW;
+    writeData(foreColor);
+    for (uint16_t i = step; i < l; i += step) {
+        uint16_t py = y + i;
+        writeRegister(LCD_SET_ROW_ADDRESS_0, py >> 8);
+        writeRegister(LCD_SET_ROW_ADDRESS_1, py & 0xFF);
+        writeCommand(LCD_WRITE_MEMORY_START);
+        writeData(foreColor);
+    }
+    LCD_CS_HIGH;
+}
+
 void Lcd::drawRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) {
     /// @brief Draws a rectangle outline.
 
     // 1. RECTANGLE OUTLINE DRAW
     // Draw rectangle border using four line primitives.
+    // Zero size: nothing to draw (x + w - 1 would also give an inverted address window)
+    if ((w == 0) || (h == 0)) return;
     if ((x < width) && (y < height)) {
         if ((x + w - 1) >= width) w = width - x;
         if ((y + h - 1) >= height) h = height - y;
@@ -1065,6 +1172,8 @@ void Lcd::fillRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) {
 
     // 1. RECTANGLE AREA FILL
     // Fill rectangle interior with foreground color.
+    // Zero size: nothing to draw (x + w - 1 would also give an inverted address window)
+    if ((w == 0) || (h == 0)) return;
     if ((x < width) && (y < height)) {
         if ((x + w - 1) >= width) w = width - x;
         if ((y + h - 1) >= height) h = height - y;
@@ -1544,6 +1653,8 @@ void Lcd::clearRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) {
 
     // 1. RECTANGLE CLEAR
     // Clear rectangle region with background color.
+    // Zero size: nothing to draw (x + w - 1 would also give an inverted address window)
+    if ((w == 0) || (h == 0)) return;
     if ((x < width) && (y < height)) {
         if ((x + w - 1) >= width) w = width - x;
         if ((y + h - 1) >= height) h = height - y;
@@ -1803,7 +1914,7 @@ void Lcd::fadeRGB24Image(const RGB24RawColor* indexPtr, const uint8_t* pixelPtr,
     }
 }
 
-void Lcd::drawInitSdAlert(SdResult sdResult) {
+void Lcd::drawInitSdAlert(const char* text, bool noCard) {
     /// @brief Draws the startup SD-card alert panel for the given status.
 
     // 1. ICON COLOR PREPARATION
@@ -1834,7 +1945,7 @@ void Lcd::drawInitSdAlert(SdResult sdResult) {
         sdDetailIconIndexRGB16[i] = (red << 11) | (green << 5) | (blue);
     }
     uint16_t offset;
-    (sdResult != SD_ERROR_DETECT) ? offset = 0 : offset = 600;
+    offset = noCard ? 600 : 0;
     x += 27;
     y += 68;
     drawRGB16Image(sdDetailIconIndexRGB16, &kSdDetailIconData[offset], kSdDetailIconIndexSize, x, y, kSdDetailIconWidth, kSdDetailIconHeight);
@@ -1862,56 +1973,11 @@ void Lcd::drawInitSdAlert(SdResult sdResult) {
     drawHLine(x, y + 24, 200);
     clearRect(380, 390, 200, 9);
 
-    // 5. ALERT TEXT SELECTION
-    // Select message string based on SD result code.
-    const char* alertText;
-    switch (sdResult) {
-        case SD_ERROR_DETECT:
-            alertText = kSdAlertTextInsert;
-            break;
-        case SD_ERROR_MOUNT:
-            alertText = kSdAlertTextFormat;
-            break;
-        case SD_ERROR_SERIAL:
-            alertText = kSdAlertTextSerial;
-            break;
-        case SD_ERROR_SYSTEMFOLDER:
-            alertText = kSdAlertTextSystemFolder;
-            break;
-        case SD_ERROR_SAMPLEFOLDER:
-            alertText = kSdAlertTextSampleFolder;
-            break;
-        case SD_ERROR_FILEFOLDER:
-            alertText = kSdAlertTextFileFolder;
-            break;
-        case SD_ERROR_DRUMKITFOLDER:
-            alertText = kSdAlertTextDrumkitFolder;
-            break;
-        case SD_ERROR_SOUNDFOLDER:
-            alertText = kSdAlertTextSoundFolder;
-            break;
-        case SD_ERROR_IMAGEFOLDER:
-            alertText = kSdAlertTextImageFolder;
-            break;
-        case SD_ERROR_FIRMWAREFOLDER:
-            alertText = kSdAlertTextFirmwareFolder;
-            break;
-        case SD_ERROR_PRESETFOLDER:
-            alertText = kSdAlertTextPresetFolder;
-            break;
-        case SD_ERROR_SYSTEMFILE:
-            alertText = kSdAlertTextSystemFile;
-            break;
-        case SD_ANALYZE:
-            alertText = kSdAlertTextAnalyze;
-            break;
-    }
-
     // 6. ALERT TEXT DRAW
     // Draw selected message centered in frame.
     setAlignment(CENTER);
     setFont(FONT_07x09);
-    drawText(alertText, strlen(alertText), 480, 390);
+    drawText(text, strlen(text), 480, 390);
 }
 
 void Lcd::drawInitSdReadAlert() {

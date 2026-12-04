@@ -19,21 +19,104 @@ extern "C" void PeriphCommonClock_Config();
 extern "C" void Sdram_Initialize();
 extern "C" void System_Initialize();
 
-/* Memory Allocation In D1 Ram ----------------------------------- */
+/* Caches -------------------------------------------------------- */
 
-uint32_t i2s_rxBuffer[I2S_TOTAL_BUFFER_SIZE] = {0x00};
-uint32_t i2s_txBuffer[I2S_TOTAL_BUFFER_SIZE] = {0x00};
+static void MPU_Config() {
+    /// @brief MPU regions for the D-cache. RAM_D1 and SDRAM: normal memory, write-back, write-allocate (write-through
+    /// is exposed to Cortex-M7 erratum 1259864, a load missing the last store); the SD driver cleans / invalidates its
+    /// 32-byte aligned buffers around every DMA (sd_diskio.c). RAM_D2 / D3: non-cacheable (I2S, UART, I2C DMA buffers).
+    /// Region 0 is the background: no access to the unused external ranges (0x60000000 - 0xDFFFFFFF: FMC NOR / NAND,
+    /// OCTOSPI) that the default map leaves open to speculative reads. ITCM read-only after the startup copy (a stray
+    /// write through a near-null pointer no longer patches audio code). Flash and DTCM keep the default map. The LCD is
+    /// driven through GPIO registers, the FMC only serves the SDRAM. Called after Sdram_Initialize: normal memory may be
+    /// read speculatively, an uninitialised FMC would stall.
+    MPU_Region_InitTypeDef r = {0};
+    HAL_MPU_Disable();
+
+    // 0: background, 4 GB no access, sub-regions 0 / 1 / 2 / 7 (code and SRAM, peripherals, system) left to the default map
+    r.Enable = MPU_REGION_ENABLE;
+    r.Number = MPU_REGION_NUMBER0;
+    r.BaseAddress = 0x00000000;
+    r.Size = MPU_REGION_SIZE_4GB;
+    r.SubRegionDisable = 0x87;
+    r.AccessPermission = MPU_REGION_NO_ACCESS;
+    r.TypeExtField = MPU_TEX_LEVEL0;
+    r.IsCacheable = MPU_ACCESS_NOT_CACHEABLE;
+    r.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
+    r.IsShareable = MPU_ACCESS_SHAREABLE;
+    r.DisableExec = MPU_INSTRUCTION_ACCESS_DISABLE;
+    HAL_MPU_ConfigRegion(&r);
+
+    r.AccessPermission = MPU_REGION_FULL_ACCESS;
+    r.TypeExtField = MPU_TEX_LEVEL1;
+    r.IsCacheable = MPU_ACCESS_CACHEABLE;  // TEX 1, C 1, B 1: write-back, write-allocate
+    r.IsBufferable = MPU_ACCESS_BUFFERABLE;
+    r.IsShareable = MPU_ACCESS_NOT_SHAREABLE;
+
+    // 1: SDRAM 16 MB (samples, delay / chorus lines, images)
+    r.Number = MPU_REGION_NUMBER1;
+    r.BaseAddress = 0xC0000000;
+    r.Size = MPU_REGION_SIZE_16MB;
+    r.SubRegionDisable = 0x00;
+    r.DisableExec = MPU_INSTRUCTION_ACCESS_DISABLE;
+    HAL_MPU_ConfigRegion(&r);
+
+    // 2: RAM_D1 320 KB (a 512 KB region with the top three 64 KB subregions off): data, bss, heap, stack, .RamFunc
+    r.Number = MPU_REGION_NUMBER2;
+    r.BaseAddress = 0x24000000;
+    r.Size = MPU_REGION_SIZE_512KB;
+    r.SubRegionDisable = 0xE0;
+    r.DisableExec = MPU_INSTRUCTION_ACCESS_ENABLE;
+    HAL_MPU_ConfigRegion(&r);
+
+    // 3 / 4: RAM_D2 32 KB, RAM_D3 16 KB: normal, non-cacheable (TEX 1, C 0, B 0), shareable
+    r.TypeExtField = MPU_TEX_LEVEL1;
+    r.IsCacheable = MPU_ACCESS_NOT_CACHEABLE;
+    r.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
+    r.IsShareable = MPU_ACCESS_SHAREABLE;
+    r.SubRegionDisable = 0x00;
+    r.DisableExec = MPU_INSTRUCTION_ACCESS_DISABLE;
+    r.Number = MPU_REGION_NUMBER3;
+    r.BaseAddress = 0x30000000;
+    r.Size = MPU_REGION_SIZE_32KB;
+    HAL_MPU_ConfigRegion(&r);
+    r.Number = MPU_REGION_NUMBER4;
+    r.BaseAddress = 0x38000000;
+    r.Size = MPU_REGION_SIZE_16KB;
+    HAL_MPU_ConfigRegion(&r);
+
+    // 5: ITCM 64 KB, read-only and executable (audio code, copied by the startup before this)
+    r.Number = MPU_REGION_NUMBER5;
+    r.BaseAddress = 0x00000000;
+    r.Size = MPU_REGION_SIZE_64KB;
+    r.AccessPermission = MPU_REGION_PRIV_RO;
+    r.TypeExtField = MPU_TEX_LEVEL0;
+    r.IsCacheable = MPU_ACCESS_NOT_CACHEABLE;
+    r.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
+    r.IsShareable = MPU_ACCESS_NOT_SHAREABLE;
+    r.DisableExec = MPU_INSTRUCTION_ACCESS_ENABLE;
+    HAL_MPU_ConfigRegion(&r);
+
+    HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
+}
+
+/* DMA Buffers In D2 Ram (non-cacheable, MPU_Config) ------------- */
+// .RAM_D2 is NOLOAD: zeroed at the start of main(), before any DMA starts
+
+__attribute__((section(".RAM_D2"), aligned(32))) uint32_t i2s_rxBuffer[I2S_TOTAL_BUFFER_SIZE];
+__attribute__((section(".RAM_D2"), aligned(32))) uint32_t i2s_txBuffer[I2S_TOTAL_BUFFER_SIZE];
 
 /* Memory Allocation In D3 Ram ----------------------------------- */
 
-__attribute__((section(".RAM_D3"))) uint8_t i2c3_rxData[2] = {0x00};
-__attribute__((section(".RAM_D3"))) uint8_t i2c3_txData[2] = {0x00};
-__attribute__((section(".RAM_D3"))) uint8_t i2c4_rxData[2] = {0x00};
-__attribute__((section(".RAM_D3"))) uint8_t i2c4_txData[2] = {0x00};
+// .RAM_D3 is NOLOAD too (an initialiser here would be dropped): zeroed in main()
+__attribute__((section(".RAM_D3"))) uint8_t i2c3_rxData[2];
+__attribute__((section(".RAM_D3"))) uint8_t i2c3_txData[2];
+__attribute__((section(".RAM_D3"))) uint8_t i2c4_rxData[2];
+__attribute__((section(".RAM_D3"))) uint8_t i2c4_txData[2];
 
-/* Sync And Midi Buffers ----------------------------------------- */
+/* Sync And Midi Buffers (UART DMA, D2 Ram) ------------------------ */
 
-uint8_t midiRxData;
+__attribute__((section(".RAM_D2"))) uint8_t midiRxData;
 
 /* Global Controller Instance ------------------------------------ */
 
@@ -42,6 +125,21 @@ Controller controller;
 int main() {
     // System Startup
     __disable_irq();
+    // The bootloader jumps here with interrupts masked but NVIC lines still enabled / pending: start from a clean NVIC
+    // (every peripheral used here enables its own line in its MSP init)
+    for (uint8_t i = 0; i < 8; i++) {
+        NVIC->ICER[i] = 0xFFFFFFFFu;
+        NVIC->ICPR[i] = 0xFFFFFFFFu;
+    }
+    __HAL_RCC_D2SRAM1_CLK_ENABLE();  // RAM_D2 (SRAM1 / SRAM2): DMA buffers
+    __HAL_RCC_D2SRAM2_CLK_ENABLE();
+    memset(i2s_rxBuffer, 0, sizeof(i2s_rxBuffer));  // .RAM_D2 / .RAM_D3 are not zeroed by the startup
+    memset(i2s_txBuffer, 0, sizeof(i2s_txBuffer));
+    midiRxData = 0;
+    memset(i2c3_rxData, 0, sizeof(i2c3_rxData));
+    memset(i2c3_txData, 0, sizeof(i2c3_txData));
+    memset(i2c4_rxData, 0, sizeof(i2c4_rxData));
+    memset(i2c4_txData, 0, sizeof(i2c4_txData));
     SCB->VTOR = APPLICATION_ADDRESS;
     SCB_InvalidateICache();
     SCB_InvalidateDCache();
@@ -53,15 +151,26 @@ int main() {
 
     // Enable Hardware FTZ (Flush-to-Zero)
     __set_FPSCR(__get_FPSCR() | (1 << 24) | (1 << 25));
+    // Interrupt handlers (the audio DMA interrupt) start with FPDSCR, not FPSCR: flush-to-zero and
+    // default NaN there too, so denormals never slow down the DSP
+    FPU->FPDSCR |= (1UL << 24) | (1UL << 25);
     __enable_irq();
 
     // Configure Clocks
     SystemClock_Config();
     PeriphCommonClock_Config();
+    // SysTick at preempt 0 (sub 3): it can no longer be held off by TIM15 / EXTI / UART chains (HAL_GetTick and the
+    // SYNC IN microsecond clock lost time behind them) and still never preempts the audio DMA (same preempt level, lower
+    // sub priority); 2026-11-29 review
+    HAL_NVIC_SetPriority(SysTick_IRQn, 0, 3);
 
     // Initialize Hardware
     System_Initialize();
     Sdram_Initialize();
+
+    // D-cache: MPU regions first (DMA buffers non-cacheable, RAM_D1 / SDRAM write-back), then enable
+    MPU_Config();
+    SCB_EnableDCache();
 
     // Initialize Application
     controller.initialize();
@@ -299,8 +408,11 @@ void HAL_I2SEx_TxRxCpltCallback(I2S_HandleTypeDef* hi2s) {
     }
 }
 
-void HAL_I2SEx_TxRxErrorCallback(I2S_HandleTypeDef* hi2s) {
+// The H7 HAL calls HAL_I2S_ErrorCallback on a DMA error (it has no TxRx error hook; the one that was here was never
+// called). The DMA is already stopped: the main loop restarts it (2026-11-27).
+void HAL_I2S_ErrorCallback(I2S_HandleTypeDef* hi2s) {
     if (hi2s->Instance == SPI3) {
+        controller.i2sRequestRestart();
     }
 }
 
@@ -320,7 +432,10 @@ void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef* hi2c) {
     }
 }
 
-void HAL_I2C_ErrorCallback(I2C_HandleTypeDef* hi2c) {}
+void HAL_I2C_ErrorCallback(I2C_HandleTypeDef* hi2c) {
+    // Keypad reads are the only interrupt/DMA transfers on I2C3 (the DAC uses blocking calls)
+    if (hi2c->Instance == I2C3) controller.interruptKeypadI2cError();
+}
 
 /* Uart Interrupts ----------------------------------------------- */
 
@@ -341,12 +456,17 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef* huart) {
     if (huart == &huart1) {
         HAL_UART_Receive_DMA(&huart1, &midiRxData, 1);
     }
+    // A failed MIDI OUT transfer never reports "complete": release the queue here, or MIDI out
+    // would stay blocked until power-off.
+    if (huart == &huart6) {
+        controller.serviceMidiTx();
+    }
 }
 
+extern "C" void faultReset(void);
+
 void Error_Handler(void) {
-    __disable_irq();
-    while (1) {
-    }
+    faultReset();  // stop the audio DMA and restart (stm32h7xx_it.c)
 }
 
 #ifdef USE_FULL_ASSERT

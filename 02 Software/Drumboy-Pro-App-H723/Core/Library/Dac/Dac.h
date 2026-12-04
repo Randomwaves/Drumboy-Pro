@@ -35,6 +35,7 @@ class Dac {
     /* Lifecycle ------------------------------------------------- */
 
     Dac();
+    void restartI2s();  // stop + restart the I2S DMA (Controller::update on i2sRestart)
     ~Dac();
     void initialize();
 

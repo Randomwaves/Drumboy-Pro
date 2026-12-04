@@ -148,7 +148,9 @@ extern "C" void System_Initialize() {
 extern "C" void Sdram_Initialize() {
     // Configure Sdram
     SDRAM_HandleTypeDef* hsdram = &hsdram1;
-    FMC_SDRAM_CommandTypeDef* Command;
+    // A local command struct (was an uninitialised pointer that wrote to 0x00000000, review 2026-12-04)
+    FMC_SDRAM_CommandTypeDef command = {};
+    FMC_SDRAM_CommandTypeDef* Command = &command;
 
     // 1. Clock Enable
     __IO uint32_t tmpmrd = 0;

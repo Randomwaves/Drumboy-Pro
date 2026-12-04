@@ -139,6 +139,32 @@ SECTIONS
     _edata = .;        /* define a global symbol at data end */
   } >RAM_D1 AT> FLASH
 
+  /* Audio-path code in ITCM (no flash wait states); the startup copies it from flash.
+     The first 64 bytes stay unused so that no function sits at address 0 (= nullptr). */
+  .itcm_text :
+  {
+    . = ALIGN(8);
+    _sitcm_section = .;
+    . = . + 64;
+    *(.itcm_text)
+    *(.itcm_text*)
+    . = ALIGN(8);
+    _eitcm = .;
+  } >ITCMRAM AT> FLASH
+  _siitcm = LOADADDR(.itcm_text);
+
+  /* DSP state and buffers in DTCM (zero-filled by the startup). DMA cannot reach DTCM:
+     I2S / SD / LCD buffers stay in RAM_D1 / RAM_D2. */
+  .dtcm_bss (NOLOAD) :
+  {
+    . = ALIGN(8);
+    _sdtcm_bss = .;
+    *(.dtcm_bss)
+    *(.dtcm_bss*)
+    . = ALIGN(8);
+    _edtcm_bss = .;
+  } >DTCMRAM
+
   /* Uninitialized data section */
   . = ALIGN(4);
   .bss :

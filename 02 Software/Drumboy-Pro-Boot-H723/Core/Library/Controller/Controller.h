@@ -29,6 +29,7 @@ class Controller {
 
     bool power;
     bool lcdTest;
+    bool lcdOn;
 
    public:
 
@@ -52,8 +53,25 @@ class Controller {
     void setLcdTest(bool test_) { lcdTest = test_; }
 
     void initialize();
-    void updateFirmware();
+    FwResult updateFirmware();
     void startApplication();
+
+    /* Boot Functions --------------------------------------- */
+
+    void boot_checkCpuFreqBoost();
+    void boot_waitForFirmware();
+    bool app_isValid();
+    static bool image_vectorsValid(uint32_t stackPointer_, uint32_t resetVector_, uint32_t imageSize_);
+
+    /* Update File Functions -------------------------------- */
+
+    FwResult fw_readHeader(const char* name_, FwHeader& header_);
+    FwResult fw_findFile(char* name_, FwHeader& header_);
+    FwResult fw_stage(const char* name_, const FwHeader& header_);
+    FwResult fw_program(const FwHeader& header_);
+    void fw_archiveAll();
+    bool fw_jobPending();
+    bool fw_setJob(bool active_);
 
     /* Crc Functions ------------------------------------------ */
 
@@ -62,8 +80,8 @@ class Controller {
     /* Flash Functions -------------------------------------- */
 
     uint32_t flash_getSector(uint32_t address);
-    uint32_t flash_eraseSector(uint32_t startSectorAddress, uint32_t wordSize);
-    uint32_t flash_writeData(uint32_t StartSectorAddress, uint32_t* data, uint32_t wordSize);
+    uint32_t flash_eraseRange(uint32_t startAddress, uint32_t byteSize);
+    uint32_t flash_writeData(uint32_t StartSectorAddress, const uint32_t* data, uint32_t wordSize);
     void flash_readData(uint32_t StartSectorAddress, uint32_t* data, uint32_t wordSize);
 
     /* Dac Functions ---------------------------------------- */
@@ -72,7 +90,8 @@ class Controller {
 
     /* Sd Functions ----------------------------------------- */
 
-    void sd_initialize();
+    SdResult sd_initialize();
+    void sd_release();
     SdResult sd_detect();
     SdResult sd_mount();
     SdResult sd_unmount();
@@ -85,6 +104,10 @@ class Controller {
     /* Lcd Functions ---------------------------------------- */
 
     void lcd_initialize();
+    void lcd_open();
+    void lcd_drawFwFrame(bool ok_, const char* title_);
+    void lcd_drawFwStatus(FwResult result_);
+    void lcd_drawNoFirmware(bool cardPresent_);
 
     /* Interrupt Functions ---------------------------------- */
 

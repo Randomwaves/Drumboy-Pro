@@ -737,11 +737,11 @@
 
 #define DAP_PEQ_PN_CFG_REG                           0x0124             // PEQ Filtre Tipleri
 #define DAP_PEQ_PN_IDX_REG                           0x0125             // PEQ Band Index (0-6)
-#define DAP_PEQ_PN_COEF_0_REG                        0x0126             // B0 Katsayısı
-#define DAP_PEQ_PN_COEF_1_REG                        0x0127             // B1 Katsayısı
-#define DAP_PEQ_PN_COEF_2_REG                        0x0128             // B2 Katsayısı
-#define DAP_PEQ_PN_COEF_3_REG                        0x0129             // A1 Katsayısı
-#define DAP_PEQ_PN_COEF_4_REG                        0x012A             // A2 Katsayısı
+#define DAP_PEQ_PN_COEF_0_REG                        0x0126             // B0 coefficient
+#define DAP_PEQ_PN_COEF_1_REG                        0x0127             // B1 coefficient
+#define DAP_PEQ_PN_COEF_2_REG                        0x0128             // B2 coefficient
+#define DAP_PEQ_PN_COEF_3_REG                        0x0129             // A1 coefficient
+#define DAP_PEQ_PN_COEF_4_REG                        0x012A             // A2 coefficient
 
 /* ---------------------------------------------------------------- */
 
