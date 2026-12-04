@@ -75,11 +75,8 @@ FwResult Controller::updateFirmware() {
     // 2. PAYLOAD INTO SDRAM + CRC + VECTOR TABLE (nothing is erased before these pass)
     if (fwResult == FW_OK) fwResult = fw_stage(name, header);
 
-    // 3. SAME FIRMWARE ALREADY INSTALLED (only when no interrupted update makes the flash suspect)
-    if ((fwResult == FW_OK) && !fw_jobPending() && app_isValid() &&
-        (crc_update(0, (const void*)FLASH_FIRMWARE_ADDRESS, header.firmwareSize) == header.crc)) {
-        fwResult = FW_SAME;
-    }
+    // 3. (removed 2026-12-04, user decision: an update file equal to the installed application is written again, as
+    //    the shipped bootloader does; FW_SAME / "FIRMWARE UP TO DATE" skipped it)
 
     // 4. FLASH PROGRAM
     if (fwResult == FW_OK) {
@@ -119,7 +116,6 @@ FwResult Controller::updateFirmware() {
     // erase / write / verify the file stays for the next attempt.
     switch (fwResult) {
     case FW_OK:
-    case FW_SAME:
         fw_archiveAll();
         break;
 
@@ -225,7 +221,7 @@ void Controller::boot_waitForFirmware() {
             lcd.clearSdFirmwareAlert();
             if (sd_initialize() == SD_OK) {
                 const FwResult result = updateFirmware();
-                if (((result == FW_OK) || (result == FW_SAME)) && !fw_jobPending() && app_isValid()) return;
+                if ((result == FW_OK) && !fw_jobPending() && app_isValid()) return;
             }
         }
         lcd_drawNoFirmware(cardPresent);
@@ -752,10 +748,6 @@ void Controller::lcd_drawFwStatus(FwResult result_) {
         lcd.setFont(FONT_07x09);
         lcd.setAlignment(CENTER);
         lcd.drawText(" FIRMWARE UPDATED ", 18, 480, 420);
-        return;
-    }
-    if (result_ == FW_SAME) {
-        lcd_drawFwFrame(true, "FIRMWARE UP TO DATE");
         return;
     }
 

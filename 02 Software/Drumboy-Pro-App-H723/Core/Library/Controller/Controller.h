@@ -885,6 +885,10 @@ class Controller {
 
     void rhythm_setTempo(uint8_t tempo_);
     void rhythm_setTempoFine(float tempoFine_);
+    uint16_t rhythm_tempoShown10() const {
+        // BPM x 10 for the screen: the filtered value while slaved to an external clock, else the set tempo
+        return (io.sync.slaveMode && (rhythm.tempoShownFine > 0.0f)) ? rhythm.tempoShown10 : (uint16_t)(rhythm.tempoFine * 10.0f + 0.5f);
+    }
     void rhythm_setMeasure(uint8_t measure_);
     void rhythm_setBar(uint8_t bar_);
     void rhythm_setQuantize(uint8_t quantize_);

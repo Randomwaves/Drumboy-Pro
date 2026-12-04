@@ -2295,7 +2295,12 @@ struct Rhythm {
     float tempoFine                                 = (float)kInitialTempo;  // sample-accurate BPM used for playback timing;
                                                                           // equals (float)tempo while free-running, holds the
                                                                           // true measured value while slaved to MIDI/sync clock
-    uint8_t measure                                 = kInitialMeasure;
+    // Slave mode only (SYNC IN / MIDI IN clock): the BPM shown on the screen, a slow-filtered tempoFine with hysteresis, so
+    // the jitter of the measured pulses does not flip the tenths (2026-12-04, user request: it moved +-0.1 every second)
+    float tempoShownFine                            = 0.0f;             // slow-filtered tempo; 0 = not seeded yet
+    uint32_t tempoShownTick                         = 0;                // HAL tick of the last filter step
+    uint16_t tempoShown10                           = kInitialTempo * 10;  // shown BPM x 10
+    uint8_t measure                                = kInitialMeasure;
     uint8_t bar                                     = kInitialBar;
     uint8_t quantize                                = kInitialQuantize;
     uint8_t measureTotal                            = kInitialMeasure * kInitialBar;
@@ -2603,6 +2608,7 @@ struct Sync {
     volatile bool rxStopFlag                        = false;        // TRS: ring low transition
     volatile bool rxResetFlag                       = false;
     volatile bool rxGateHigh                        = false;        // TRS ring state snapshot
+    volatile bool clockArmed                        = false;        // CLOCK: PLAY armed it; every pulse stream starts the song until STOP
 
     uint32_t txPulseCounter                         = 0;            // Pulses sent so far (Bresenham output tracker)
     uint8_t txTrsTickCounter                        = 0;            // TRS pulse divider from MIDI clock ticks

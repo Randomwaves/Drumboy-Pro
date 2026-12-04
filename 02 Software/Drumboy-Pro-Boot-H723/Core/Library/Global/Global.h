@@ -215,7 +215,7 @@ typedef enum {
     FW_ERROR_IMAGE                                  = 0x08,  // vector table does not fit an application
     FW_ERROR_ERASE                                  = 0x09,
     FW_ERROR_WRITE                                  = 0x0A,
-    FW_SAME                                         = 0x0B,  // the installed application is already this file
+    FW_SAME                                         = 0x0B,  // unused since 2026-12-04 (the same file is written again)
     FW_NONE                                         = 0x0C,  // no update file on the card
 } FwResult;
 

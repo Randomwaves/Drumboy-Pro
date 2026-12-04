@@ -960,11 +960,11 @@ void Controller::update() {
         if (io.midi.rxStopFlag) {
             io.midi.rxStopFlag = false;
             if (io.syncIn == 0) {
-                // MIDI transport mode: master stop always wins, and it stops at once. (It was
-                // quantized like the STOP key: the slave played on to the end of the bar while
-                // the master had already stopped.)
+                // MIDI transport mode: the master's STOP stops like the STOP key, at the next trigger
+                // point (triggerStop; 2026-12-04, user decision: it stopped at once); a Start / Continue
+                // before that point clears the pending stop and plays on.
                 if (io.sync.slaveMode && io.midi.rxTransport) {
-                    if (playActive) stop();
+                    if (playActive && !stopFlag) triggerStop();
                     ignoreNextMidiStopAfterSpecialCmd = false;
                     clearMidiArmedState(playArmed, recordArmed, playIcon, recordIcon, textClearFlag);
                 }
@@ -996,6 +996,14 @@ void Controller::update() {
             io.midi.rxClockFlag = false;
         }
 
+        // 14a. CLOCK ARMED AGAIN: a stream ended and the song stopped; PLAY stays armed for the next stream (shown)
+        if ((io.syncIn == 1) && io.sync.clockArmed && !playActive && !playArmed && !metronome.precountState) {
+            playArmed = true;
+            playIcon.flag = true;
+            playIcon.mode = true;
+            textArmedFlag = true;
+        }
+
         // 15. INBOUND SYNC HANDLING (MODE-A / MODE-B)
         // MODE-A: clock-only sync; local play/record can arm and start on next clock.
         // MODE-B: gate controls play/stop; clock continuously updates tempo.
@@ -1007,7 +1015,10 @@ void Controller::update() {
 
         if (io.sync.rxPlayFlag) {
             io.sync.rxPlayFlag = false;
-            if ((io.syncIn == 2) && (playArmed || recordArmed)) {
+            if (playActive) {
+                // GATE high again / a new CLOCK stream before the stop point: the pending stop is cancelled, play on
+                if (stopFlag) transport_cancelStop();
+            } else if ((io.syncIn == 2) && (playArmed || recordArmed)) {
                 bool wasPlayArmed = playArmed;
                 bool wasRecordArmed = recordArmed;
                 clearMidiArmedState(playArmed, recordArmed, playIcon, recordIcon, textClearFlag);
@@ -1043,9 +1054,9 @@ void Controller::update() {
         }
         if (io.sync.rxStopFlag) {
             io.sync.rxStopFlag = false;
-            // GATE low: the master stopped: stop at once and back to the start, as CLOCK does when its pulses stop (the
-            // quantized stop played on up to a bar and ignored a gate high meanwhile; 2026-11-29 review)
-            (io.syncIn == 2) ? reset() : triggerStop();
+            // GATE low: the master stopped: stop like the STOP key, at the next trigger point (2026-12-04, user decision:
+            // it stopped at once and went back to the start); a gate high before that point cancels the stop (rxPlayFlag)
+            if ((playActive || metronome.precountState) && !stopFlag) triggerStop();
             clearMidiArmedState(playArmed, recordArmed, playIcon, recordIcon, textClearFlag);
         }
         if (io.sync.rxResetFlag) {
@@ -2109,15 +2120,21 @@ void Controller::keyboard_action() {
                                 if (!alertFlag) {
                                     if ((playActive) && (!stopFlag)) {
                                         triggerStop();
+                                        io.sync.clockArmed = false;  // CLOCK: STOP disarms (no restart at the next stream)
                                     } else if (playActive) {
                                         transport_cancelStop();  // a stop is waiting: keep playing
+                                        if (io.syncIn == 1) io.sync.clockArmed = true;
                                     } else if (io.sync.slaveMode && (io.syncIn == 2)) {
                                         playArmed = !playArmed;
                                         playIcon.flag = true;
                                         playIcon.mode = playArmed;
                                         (playArmed || recordArmed) ? textArmedFlag = true : textClearFlag = true;
                                     } else if (io.sync.slaveMode && io.syncIn) {
+                                        // CLOCK: PLAY arms, and the arming stays: every pulse stream starts the song, its
+                                        // end stops it (quantized) and Drumboy waits armed for the next one; PLAY again or
+                                        // STOP disarms (2026-12-04, user decision: the first pulse started it unasked)
                                         playArmed = !playArmed;
+                                        io.sync.clockArmed = playArmed;
                                         playIcon.flag = true;
                                         playIcon.mode = playArmed;
                                         (playArmed || recordArmed) ? textArmedFlag = true : textClearFlag = true;
@@ -9573,7 +9590,7 @@ bool Controller::panel_buildView(panel::View& v_) {
             v_.rhythm.loopEnd = rhythm.loopEnd;
             v_.rhythm.swingTicks = kSwingGridInterval[(rhythm.swingGrid <= kMaxSwingGrid) ? rhythm.swingGrid : kInitialSwingGrid];
             v_.rhythm.quantTicks = (uint16_t)kQuantizeInterval[(rhythm.quantize <= kMaxQuantize) ? rhythm.quantize : kInitialQuantize];
-            v_.rhythm.tempo10 = (uint16_t)(rhythm.tempoFine * 10.0f + 0.5f);
+            v_.rhythm.tempo10 = rhythm_tempoShown10();
             // beat cursor: changes once per beat (cheap redraw), none while stopped or counting in
             v_.rhythm.playBeat = (playActive && !metronome.precountState) ? (int16_t)(playInterval / measureInterval) : -1;
             return true;
@@ -9613,7 +9630,7 @@ bool Controller::panel_buildView(panel::View& v_) {
             const uint32_t now = HAL_GetTick();
             v_.sync.liveSync = (io.syncIn != 0) && (io.sync.rxPulseLastTick != 0) && ((now - io.sync.rxPulseLastTick) < 150);
             v_.sync.liveMidi = kIoMidiModeDataLibrary[io.midiIn].clockEnabled && (io.midi.rxClockCount != 0) && ((now - io.midi.rxClockBeatStart) < 1500);
-            v_.sync.tempo10 = (uint16_t)(rhythm.tempoFine * 10.0f + 0.5f);
+            v_.sync.tempo10 = rhythm_tempoShown10();
             return true;
         }
 
@@ -13781,23 +13798,41 @@ void Controller::rhythm_setTempoFine(float tempoFine_) {
     rhythm.tempoFine = tempoFine_;
     updatePlayTimerPeriod();
 
-    // 3. DISPLAY/PRESET VALUE
-    // Only touch the integer tempo (and redraw) when its rounded value actually changes.
+    // 3. PRESET VALUE
     // The measured value is not a user setting: the tenths are not stored (saved and shown after
-    // slave mode as the whole BPM). The display shows tempoFine and redraws when its tenths move.
+    // slave mode as the whole BPM).
     rhythm.tempoTenth = 0;
-    static uint16_t shownTempo10 = 0;
-    const uint16_t tempo10 = (uint16_t)(tempoFine_ * 10.0f + 0.5f);
-    uint8_t roundedTempo = (uint8_t)(tempoFine_ + 0.5f);
-    bool redraw = (tempo10 != shownTempo10);
+
+    // 4. SHOWN BPM (slave mode only; rhythm_tempoShown10)
+    // The measured tempo jitters with the source's pulses (at 2 PPQN each pulse is half a beat): shown raw, the tenths
+    // flipped every second (2026-12-04, user report with a Roland T-8). A time-based low-pass (kTempoShownTauS, the same
+    // for 1 PPQN sync and 24 PPQN MIDI clock) and a hysteresis of 0.075 BPM keep the number still; a change of more than
+    // 1 BPM (the master's tempo was changed, a new stream) is shown at once. Playback keeps following tempoFine.
+    constexpr float kTempoShownTauS = 1.0f;
+    constexpr float kTempoShownJump = 1.0f;
+    constexpr float kTempoShownHyst10 = 0.75f;
+    const uint32_t now = HAL_GetTick();
+    float shown = rhythm.tempoShownFine;
+    bool snap = (shown <= 0.0f) || (fabsf(tempoFine_ - shown) > kTempoShownJump);
+    if (snap) {
+        shown = tempoFine_;
+    } else {
+        const float dt = (float)(now - rhythm.tempoShownTick) * 0.001f;
+        shown += (tempoFine_ - shown) * (dt / (kTempoShownTauS + dt));
+    }
+    rhythm.tempoShownFine = shown;
+    rhythm.tempoShownTick = now;
+    const float shown10 = shown * 10.0f;
+    if (snap || (fabsf(shown10 - (float)rhythm.tempoShown10) >= kTempoShownHyst10)) {
+        rhythm.tempoShown10 = (uint16_t)(shown10 + 0.5f);
+    }
+
+    // The whole BPM (header bar, tempo-synced delays) follows the shown value, so it does not flip at x.5 either.
+    const uint8_t roundedTempo = (uint8_t)((rhythm.tempoShown10 + 5U) / 10U);
     if (roundedTempo != rhythm.tempo) {
         rhythm.tempo = roundedTempo;
         effect[0].delay.update(roundedTempo);
         effect[1].delay.update(roundedTempo);
-        redraw = true;
-    }
-    if (redraw) {
-        shownTempo10 = tempo10;
     }
 }
 
@@ -14330,6 +14365,7 @@ void Controller::io_setSyncIn(uint8_t mode_) {
         io.sync.rxStopFlag = false;
         io.sync.rxResetFlag = false;
         io.sync.rxGateHigh = false;
+        io.sync.clockArmed = false;  // a mode change disarms CLOCK (section 3a clears the shown arming)
         {
             // phase lock: a new reference at the next pulse when playing (an old one froze or raced the song)
             const uint32_t pm = __get_PRIMASK();
@@ -14367,6 +14403,8 @@ void Controller::io_setSyncIn(uint8_t mode_) {
             io.sync.slaveMode = false;
             io.sync.masterMode = false;
         }
+
+        rhythm.tempoShownFine = 0.0f;  // the shown BPM starts again from the next measured tempo
 
         // 4a. TEMPO SNAP-BACK
         // Leaving slave mode: drop the fractional tempo and resume on the exact whole BPM.
@@ -14483,6 +14521,8 @@ void Controller::io_setSyncOut(uint8_t mode_) {
             io.sync.masterMode = false;
         }
 
+        rhythm.tempoShownFine = 0.0f;  // the shown BPM starts again from the next measured tempo
+
         // 4a. TEMPO SNAP-BACK
         // Leaving slave mode: drop the fractional tempo and resume on the exact whole BPM.
         if (!io.sync.slaveMode && (rhythm.tempoFine != ((float)rhythm.tempo + (float)rhythm.tempoTenth * 0.1f))) {
@@ -14577,6 +14617,8 @@ void Controller::io_setMidiIn(uint8_t mode_) {
             io.sync.slaveMode = false;
             io.sync.masterMode = false;
         }
+
+        rhythm.tempoShownFine = 0.0f;  // the shown BPM starts again from the next measured tempo
 
         // 3a. TEMPO SNAP-BACK
         // Leaving slave mode: drop the fractional tempo and resume on the exact whole BPM.
@@ -20982,8 +21024,16 @@ void Controller::io_syncCheckTimeout() {
         io.sync.rxPulseBpm = 0;
     }
     __set_PRIMASK(pm);
-    // also when stopped mid-song (STOP while the master ran): the next stream starts at the song start, with the master
-    if (over && (io.syncIn == 1) && (playActive || metronome.precountState || (playInterval != 0))) reset();
+    // Playing: stop like the STOP key, at the next trigger point (2026-12-04, user decision: it stopped at once and went
+    // back to the start); a new stream before that point cancels the stop (interruptSyncInPulse -> rxPlayFlag).
+    // Stopped mid-song (STOP while the master ran): back to the song start, so the next stream starts with the master.
+    if (over && (io.syncIn == 1)) {
+        if (playActive || metronome.precountState) {
+            if (!stopFlag) triggerStop();
+        } else if (playInterval != 0) {
+            reset();
+        }
+    }
 }
 
 void Controller::interruptSyncInGate() {
@@ -21073,13 +21123,15 @@ void Controller::interruptSyncInPulse() {
     }
 
     // 4. START (CLOCK)
-    // The first pulse of a stream starts the transport by itself (2026-11-29, user decision: it waited for PLAY to be
-    // armed and did nothing otherwise); PLAY / REC armed start on the next pulse as before. A STOP pressed while the
-    // master runs holds until its pulses stop. GATE starts and stops with the gate.
-    if ((io.syncIn == 1) && !playActive && (playArmed || recordArmed || streamStart)) {
+    // PLAY / REC armed start on the next pulse; PLAY's arming stays (io.sync.clockArmed), so after a stream has ended
+    // the first pulse of the next one starts the song again (2026-12-04, user decision; the first pulse of any stream
+    // started it unasked, also from a clock that runs while its master is stopped). GATE starts and stops with the gate.
+    if ((io.syncIn == 1) && !playActive && (playArmed || recordArmed)) {
         io.sync.rxPlayFlag = true;
         gSyncStartPulse = gSyncPulses;  // this pulse is song tick 0
         gSyncStartValid = true;
+    } else if ((io.syncIn == 1) && playActive && streamStart && stopFlag) {
+        io.sync.rxPlayFlag = true;  // the master runs again before the pending stop: the main loop cancels it
     }
     // GATE: the first pulse with the gate high is song tick 0 (the gate is polled by the main loop, which starts later)
     // (only before the main loop saw the gate go high: stopped by a key with the gate still high, a later pulse must not
@@ -22552,7 +22604,7 @@ bool MixerMenu::alt(uint8_t id, char label[11], uint16_t& color) const {
 static const uint8_t kRhythmLayout[8] = {RH_TEMPO, RH_MEASURE, RH_BAR, RH_QUANTIZE, RH_SWING, RH_SWINGGRID, RH_LOOPSTART, RH_LOOPEND};
 
 static const ui::ParamDef kRhythmParamDef[RH_COUNT] = {
-    {kHeaderTempo, "BPM", kMinTempo, kMaxTempo, -1, 0},                                 // bar: whole BPM, text: tempoFine
+    {kHeaderTempo, "BPM", kMinTempo, kMaxTempo, -1, 0},                                 // bar: whole BPM, text: rhythm_tempoShown10()
     {kHeaderMeasure, "   ", kMinMeasure, kMaxMeasure, -1, ui::PARAM_ALT},                 // LOCK left on the sign row
     {kHeaderBar, "   ", kMinBar, kMaxBar, -1, ui::PARAM_ALT},
     {kHeaderQuantize, "   ", kMinQuantize, kMaxQuantize, -1, ui::PARAM_ALT},
@@ -22600,7 +22652,7 @@ uint8_t RhythmMenu::format(uint8_t id, int16_t value, char text[11]) const {
     char n[10];
     switch (id) {
         case RH_TEMPO: {
-            const uint16_t t10 = (uint16_t)(r.tempoFine * 10.0f + 0.5f);
+            const uint16_t t10 = c_.rhythm_tempoShown10();
             snprintf(n, sizeof(n), "%u.%u", (unsigned)(t10 / 10), (unsigned)(t10 % 10));
             rightText(text, n);
             return kMenuDataTextSize;
