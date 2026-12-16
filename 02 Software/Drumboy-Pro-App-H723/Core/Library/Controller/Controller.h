@@ -9,6 +9,7 @@
 #include "panel/Panel.h"
 #include "ui/TabStrip.h"
 #include "MenuPages.h"
+#include "MelodicPerformance.h"
 #include "fatfs.h"
 #include "main.h"
 #include "sdmmc.h"
@@ -138,6 +139,26 @@ class Controller {
     uint8_t activeEncoderBank;                                          // Current mapping for rotary encoders
     uint8_t activeSongBank;                                             // Currently playing pattern bank
     uint8_t targetSongBank;                                             // Bank queued for next transition
+    melodic::Config melodicPerformance;                                // Runtime-only Note mode; project format is unchanged
+    melodic::MidiHitQueue melodicMidiHits;
+    melodic::Progression progression;
+    uint8_t progressionArpRate = 1;  // Stock three-note rate.
+    uint8_t progressionGate = kSynthDefaultGate;
+    bool progressionOpen = false;
+    melodic::FollowRoute harmonyRoutes[kLayerLibrarySize] = {};
+    volatile uint32_t melodicBankEpoch = 0;
+    volatile uint32_t melodicSequenceTick = 0;
+    struct MonitoredBeat {
+        uint32_t due = 0;
+        uint16_t position = 0;
+        uint8_t bank = 0;
+        bool active = false;
+    };
+    MonitoredBeat monitoredBeats[kLayerLibrarySize][4] = {};
+    uint32_t simpleBeatNextTick[kLayerLibrarySize] = {};
+    uint16_t simpleBeatPosition[kLayerLibrarySize] = {};
+    volatile bool harmonySeedPending = false;
+    volatile uint16_t harmonyStep[kLayerLibrarySize] = {};              // One sequenced root/chord snapshot per layer
 
     bool bankShiftFlag;                                                 // Indicates bank switch is pending
     bool bankActionFlag;                                                // Trigger for bank transition logic
@@ -1072,7 +1093,33 @@ class Controller {
 
     /* Layer Functions ------------------------------------------- */
 
-    void layer_playBeat(uint8_t layerNum_, float fillVolMultiplier_, const Beat* beat_ = nullptr, uint16_t beatTicks_ = 0);
+    void layer_playBeat(uint8_t layerNum_, float fillVolMultiplier_, const Beat* beat_ = nullptr,
+                        uint16_t beatTicks_ = 0, uint8_t midiPitchPlusOne_ = 0);
+    void midi_audioNoteOn(uint8_t layerNum_, uint8_t midiPitchPlusOne_);
+    void melodic_toggle();
+    void progression_show(bool open);
+    void progression_stepControl(uint8_t control, int8_t direction);
+    const char* progression_blocker();
+    void progression_apply();
+    void melodic_stepControl(uint8_t control_, int8_t direction_);
+    void harmonyResolveSource();
+    uint16_t harmonySources();
+    bool harmonySourceEligible(int source);
+    uint16_t harmonyPreviewStep(uint8_t source, uint16_t position, bool allowFuture = true);
+    void harmonyResetRoutes();
+    void harmonySeedSteps();
+    uint16_t harmonySourceStep(bool playing);
+    void harmonyClearSteps();
+    void melodic_triggerPad(uint8_t pad_);
+    void melodic_clearMidiHits();
+    void melodic_trigger(uint8_t layerNum_, const melodic::Note& note_, bool audition_ = false, const melodic::MidiHit* hit_ = nullptr);
+    melodic::MidiHit melodic_captureHit(uint8_t layer, uint8_t pitch);
+    void melodic_markMonitored(uint8_t layer, uint8_t bank, uint16_t position, bool wrap);
+    bool melodic_consumeMonitored(uint8_t layer, uint16_t position);
+    void melodic_clearMonitored();
+    void melodic_refreshPadLeds();
+    melodic::Note melodic_padNote(uint8_t pad, uint16_t guide);
+    void harmony_stepControl(uint8_t control, int8_t direction);
 
     /* Layer Inst Functions -------------------------------------- */
 
@@ -1130,7 +1177,10 @@ class Controller {
     void layerSong_menuDown(uint8_t tab_);
 
 
-    void layerSong_setBeat(uint8_t layerNum_, uint8_t bankNum_, uint16_t interval_, uint8_t fillType_, uint8_t fillPattern_, uint8_t fillTime_, uint8_t fillLevel_, bool selected_, bool quantize_ = true, uint8_t level_ = kBeatLevelMax);
+    void layerSong_setBeat(uint8_t layerNum_, uint8_t bankNum_, uint16_t interval_, uint8_t fillType_, uint8_t fillPattern_,
+                           uint8_t fillTime_, uint8_t fillLevel_, bool selected_, bool quantize_ = true,
+                           uint8_t level_ = kBeatLevelMax, const melodic::Note* pitch_ = nullptr, bool monitored_ = false,
+                           const melodic::MidiHit* capture_ = nullptr);
     void layerSong_setSelectedBeatFill(uint8_t fillType_, uint8_t fillPattern_, uint8_t fillTime_, uint8_t fillLevel_);
     void layerSong_setSelectedBeatFillTime(uint8_t fillTime_);
     void layerSong_applyFillSpan(uint8_t layerNum_);                    // STEP: fills span one step (SONG MODE change)
@@ -1188,7 +1238,8 @@ class Controller {
     float lfo_wave(uint8_t lfoNum_, bool hold_);
     float lfo_scale(uint8_t lfoAssign_);                                        // module LFO: factor 1 - DEPTH x (1 - wave), 1 when none (the value moves between (1 - DEPTH) x value and value)                                // wave 0..1 at the LFO position (SHAPE, INVERT); hold_: RANDOM as 8 steps per cycle
     bool lfoLive(uint8_t lfoAssign_) const { return (lfoAssign_ > 0) && (lfoAssign_ <= kLfoLibrarySize) && lfoLibrary[lfoAssign_ - 1].active; }
-    void synth_trigger(uint8_t layerNum_, float fillVolMultiplier_, const Beat* beat_, uint16_t beatTicks_);
+    void synth_trigger(uint8_t layerNum_, float fillVolMultiplier_, const Beat* beat_, uint16_t beatTicks_,
+                       uint8_t midiPitchPlusOne_);
     bool layerIsSynth(uint8_t layerNum_) const { return (layerNum_ < kLayerLibrarySize) && (layerLibrary[layerNum_].source == LAYER_SYNTH); }
     bool layerPlayable(uint8_t layerNum_) const { return layerIsSynth(layerNum_) || layerLibrary[layerNum_].samplePlay; }
 

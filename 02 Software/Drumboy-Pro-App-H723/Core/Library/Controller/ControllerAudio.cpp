@@ -2186,7 +2186,7 @@ DSP_ITCM bool Controller::audio_sampleVoice(uint8_t layerNum_, float* out_) {
         const uint16_t copySize = (remainder > count) ? count : (uint16_t)remainder;
         float cache[kN];
         if (copySize > 0) sampleReadBlock(aBD.ramAddress, (uint32_t)aBD.counter, cache, copySize);
-        if (aBD.counter == aBD.counterStart) io.midi.txTriggerNoteOn[layerNum_] = true;
+        if (aBD.counter == aBD.counterStart) midi_audioNoteOn(layerNum_, aBD.midiPitchPlusOne);
         uint16_t done = copySize;
         bool faded = false;  // an outside fade (source switch, sector reload: newBeatFlag false) is over: the hit ends
         for (uint16_t j = 0; j < copySize; j++) {
@@ -2333,18 +2333,18 @@ DSP_ITCM bool Controller::audio_sampleVoice(uint8_t layerNum_, float* out_) {
 
         switch (aBD.directionMode) {
             case 0:  // forward
-                if (aBD.counter == aBD.counterStart) io.midi.txTriggerNoteOn[layerNum_] = true;
+                if (aBD.counter == aBD.counterStart) midi_audioNoteOn(layerNum_, aBD.midiPitchPlusOne);
                 aBD.counter += aBD.increment;
                 if (aBD.counter > (aBD.counterEnd - 1.0f)) endFlag = true;
                 break;
             case 1:  // backward
-                if (aBD.counter == aBD.counterEnd - 1.0f) io.midi.txTriggerNoteOn[layerNum_] = true;
+                if (aBD.counter == aBD.counterEnd - 1.0f) midi_audioNoteOn(layerNum_, aBD.midiPitchPlusOne);
                 aBD.counter -= aBD.increment;
                 if (aBD.counter < aBD.counterStart) endFlag = true;
                 break;
             case 2:  // PING: forward, then backward
                 if (aBD.directionPhase == 0) {
-                    if (aBD.counter == aBD.counterStart) io.midi.txTriggerNoteOn[layerNum_] = true;
+                    if (aBD.counter == aBD.counterStart) midi_audioNoteOn(layerNum_, aBD.midiPitchPlusOne);
                     aBD.counter += aBD.increment;
                     if (aBD.counter > (aBD.counterEnd - 1.0f)) {
                         aBD.counter = (double)aBD.counterEnd - 1.0;
@@ -2358,7 +2358,7 @@ DSP_ITCM bool Controller::audio_sampleVoice(uint8_t layerNum_, float* out_) {
                 break;
             case 3:  // PONG: backward, then forward
                 if (aBD.directionPhase == 0) {
-                    if (aBD.counter == aBD.counterEnd - 1.0f) io.midi.txTriggerNoteOn[layerNum_] = true;
+                    if (aBD.counter == aBD.counterEnd - 1.0f) midi_audioNoteOn(layerNum_, aBD.midiPitchPlusOne);
                     aBD.counter -= aBD.increment;
                     if (aBD.counter < aBD.counterStart) {
                         aBD.counter = aBD.counterStart;
@@ -2522,7 +2522,7 @@ DSP_ITCM bool Controller::audio_synthVoice(uint8_t voiceNum_, float* out_) {
         if (!legato) {
             lD.beatStartFlag = true;
             lD.beatEndFlag = false;
-            io.midi.txTriggerNoteOn[layerNum] = true;
+            midi_audioNoteOn(layerNum, nt.midiPitchPlusOne);
         }
     }
 
@@ -2961,7 +2961,8 @@ DSP_ITCM float Controller::lfo_wave(uint8_t lfoNum_, bool hold_) {
     return v;
 }
 
-void Controller::synth_trigger(uint8_t layerNum_, float fillVolMultiplier_, const Beat* beat_, uint16_t beatTicks_) {
+void Controller::synth_trigger(uint8_t layerNum_, float fillVolMultiplier_, const Beat* beat_, uint16_t beatTicks_,
+                               uint8_t midiPitchPlusOne_) {
     /// @brief SYNTH layer hit: reads the layer (LEVEL, PITCH, ATTACK, DECAY, A-D, sends with their LFOs) and,
     /// on a melodic beat, NOTE / GATE / SLIDE / ACCENT / ARP; publishes the note to the audio interrupt.
 
@@ -2974,6 +2975,7 @@ void Controller::synth_trigger(uint8_t layerNum_, float fillVolMultiplier_, cons
 
     SynthNote nt;
     memset(&nt, 0, sizeof(nt));
+    nt.midiPitchPlusOne = midiPitchPlusOne_;
     const uint8_t kind = (layer.synthKind < kSynthKindCount) ? layer.synthKind : 0;
     const uint8_t eng = (uint8_t)((kind * kSynthEngineCount) + ((layer.synthEngine[kind] < kSynthEngineCount) ? layer.synthEngine[kind] : 0));
     const bool melodic = (kind == SYNTH_MELODIC);

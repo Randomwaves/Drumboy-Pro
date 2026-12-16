@@ -8,6 +8,9 @@
 // vector table must point into RAM / the application, so a wrong .bin is refused before it reaches a device.
 
 #include <cstdio>
+#include <cstring>
+
+#include "../Drumboy-Pro-App-H723/Core/Library/Global/MelodicVersion.h"
 #include <fstream>
 #include <stdint.h>
 #include <vector>
@@ -15,12 +18,6 @@
 using namespace std;
 
 const char sourceName[] = "Drumboy-Pro-App-H723.bin";
-const char targetName[] = "Drumboy_Pro_Fw_01_10.bin";
-
-// Decimal: the bootloader accepts major < 10 and minor < 100 and shows them as V<major>.<minor, two digits>.
-const uint16_t versionMajor = 1;
-const uint16_t versionMinor = 10;
-
 const char headerTitle[] = "RW_DRUMBOY_PRO_FIRMWARE ";      // 24 bytes, no terminator written
 const uint32_t kFlashWord = 32;                              // STM32H723 flash programming unit
 const uint32_t kAppAddress = 0x08020000;                     // application start (sector 1)
@@ -58,7 +55,25 @@ static void putWord(ofstream& target, uint32_t value, uint8_t bytes) {
 	for (uint8_t i = 0; i < bytes; i++) target.put((char)((value >> (8 * i)) & 0xFF));
 }
 
-int main() {
+int main(int argc, char* argv[]) {
+	unsigned versionMajor = 0, versionMinor = 0;
+	char suffix = 0;
+	if (sscanf(DRUMBOY_PACKAGE_VERSION, "%u.%u%c", &versionMajor, &versionMinor, &suffix) != 2 ||
+	    versionMajor >= 10 || versionMinor >= 100) {
+		fprintf(stderr, "error: invalid updater version %s\n", DRUMBOY_PACKAGE_VERSION);
+		return 1;
+	}
+	char targetName[32];
+	snprintf(targetName, sizeof(targetName), "Drumboy_Pro_Fw_%02u_%02u.bin", versionMajor, versionMinor);
+	if (argc == 2 && strcmp(argv[1], "--package-info") == 0) {
+		printf("%s %s %s\n", DRUMBOY_MELODIC_BUILD_DIRECTORY, targetName, DRUMBOY_PACKAGE_VERSION);
+		return 0;
+	}
+	if (argc != 1) {
+		fprintf(stderr, "usage: %s [--package-info]\n", argv[0]);
+		return 1;
+	}
+
 	ifstream source(sourceName, ifstream::binary);
 	if (!source) {
 		fprintf(stderr, "error: %s not found\n", sourceName);
@@ -67,10 +82,6 @@ int main() {
 	vector<uint8_t> payload((istreambuf_iterator<char>(source)), istreambuf_iterator<char>());
 	const uint32_t binSize = (uint32_t)payload.size();
 
-	if ((versionMajor >= 10) || (versionMinor >= 100)) {
-		fprintf(stderr, "error: version %u.%u out of range (major < 10, minor < 100)\n", versionMajor, versionMinor);
-		return 1;
-	}
 	if (binSize < 8) {
 		fprintf(stderr, "error: %s is empty or too short\n", sourceName);
 		return 1;
