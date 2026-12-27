@@ -27,9 +27,92 @@ uint8_t dataFlash[1024];
 
 Controller controller;
 
+/* Bootloader Fault Record --------------------------------------- */
+
+// Last 32 bytes of the DTCM: the linker script places nothing there and a software reset keeps it.
+struct FaultRecord {
+    uint32_t magic;
+    uint32_t code;        // BOOT_FAULT_x, 0 = none
+    uint32_t duringInit;  // 1: clocks / peripherals were not running yet
+    uint32_t count;       // faults in a row since the bootloader last ran through
+    uint32_t check;       // ~(magic ^ code ^ duringInit ^ count)
+    uint32_t flush[3];    // written last: a reset drops the last write to each half of the DTCM
+};
+static volatile FaultRecord* const faultRecord = (volatile FaultRecord*)0x2001FFE0;
+static const uint32_t kFaultMagic = 0x52574654;
+static const uint32_t kFaultMaxCount = 3;
+static volatile uint32_t initRunning = 1;
+
+static void fault_write(uint32_t code, uint32_t duringInit, uint32_t count) {
+    faultRecord->magic = kFaultMagic;
+    faultRecord->code = code;
+    faultRecord->duringInit = duringInit;
+    faultRecord->count = count;
+    faultRecord->check = ~(kFaultMagic ^ code ^ duringInit ^ count);
+    __DSB();
+    for (uint8_t i = 0; i < 3; i++) faultRecord->flush[i] = 0;
+    __DSB();
+}
+
+extern "C" void boot_fault(uint32_t code) {
+    // Called from the fault handlers, so nothing here may need an interrupt or the clock setup.
+    __disable_irq();
+    if (CoreDebug->DHCSR & CoreDebug_DHCSR_C_DEBUGEN_Msk) __BKPT(0);  // debugger: stop where it happened
+
+    // boot_takeFault() wrote the record at the start of this pass, so it can be read
+    const uint32_t count = faultRecord->count + 1;
+    if (count <= kFaultMaxCount) {
+        fault_write(code, initRunning, count);
+        NVIC_SystemReset();
+    }
+    // The fault screen faults too: only the status LED is left (blinking, until the power is switched off)
+    RCC->AHB4ENR |= RCC_AHB4ENR_GPIOCEN;
+    __DSB();
+    LED0_GPIO_Port->MODER = (LED0_GPIO_Port->MODER & ~GPIO_MODER_MODE1) | GPIO_MODER_MODE1_0;  // PC1 output
+    while (true) {
+        LED0_GPIO_Port->ODR ^= LED0_Pin;
+        for (volatile uint32_t i = 0; i < 4000000; i++) {
+        }
+    }
+}
+
+extern "C" uint32_t boot_takeFault(uint32_t* duringInit) {
+    // The record counts only after a software reset: after power-on the RAM is random (and is written before it is read).
+    const uint32_t flags = RCC->RSR;
+    RCC->RSR |= RCC_RSR_RMVF;
+    uint32_t code = BOOT_FAULT_NONE;
+    uint32_t count = 0;
+    *duringInit = 0;
+    if ((flags & RCC_RSR_SFTRSTF) && !(flags & (RCC_RSR_PORRSTF | RCC_RSR_BORRSTF))) {
+        const uint32_t recCode = faultRecord->code;
+        const uint32_t recInit = faultRecord->duringInit;
+        const uint32_t recCount = faultRecord->count;
+        if ((faultRecord->magic == kFaultMagic) && (faultRecord->check == ~(kFaultMagic ^ recCode ^ recInit ^ recCount))) {
+            code = recCode;
+            count = recCount;
+            *duringInit = recInit;
+        }
+    }
+    fault_write(BOOT_FAULT_NONE, 0, count);
+    return code;
+}
+
+extern "C" void boot_clearFault(void) {
+    fault_write(BOOT_FAULT_NONE, 0, 0);
+}
+
 int main() {
     // System Startup
     HAL_Init();
+
+    // Fault of the pass before this one. During the clock / peripheral setup: only the screen is started (GPIO, on the
+    // internal 64 MHz oscillator), the setup would fail again.
+    uint32_t duringInit = 0;
+    const uint32_t fault = boot_takeFault(&duringInit);
+    if ((fault != BOOT_FAULT_NONE) && duringInit) {
+        MX_GPIO_Init();
+        controller.boot_showInitFault(fault);
+    }
 
     // Configure Clocks
     SystemClock_Config();
@@ -40,7 +123,8 @@ int main() {
     Sdram_Initialize();
 
     // Initialize Boot Controller
-    controller.initialize();
+    initRunning = 0;
+    controller.initialize(fault);
 
     // Main Loop
     while (true) {
@@ -188,9 +272,7 @@ extern "C" void Sdram_Initialize() {
 }
 
 void Error_Handler(void) {
-    __disable_irq();
-    while (1) {
-    }
+    boot_fault(BOOT_FAULT_INIT);
 }
 
 #ifdef USE_FULL_ASSERT

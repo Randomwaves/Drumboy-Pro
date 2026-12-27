@@ -227,7 +227,6 @@ class SongMenu : public PageMenu {
     uint8_t layer() const;
     bool melodic() const;
     const Beat* beat() const;               // selected beat of the active song bank (nullptr: none)
-    bool offBeat() const;                   // a fill layer's selected beat with fill type OFF
     bool levelTab(uint8_t id) const;        // LEVEL tab of a fill layer with a selected beat
 };
 

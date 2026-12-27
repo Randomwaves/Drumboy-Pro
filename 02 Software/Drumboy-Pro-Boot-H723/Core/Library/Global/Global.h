@@ -186,7 +186,8 @@ typedef enum {
     SD_ERROR_SERIAL                                 = 0x04,
     SD_ERROR_SYSTEMFOLDER                           = 0x05,
     SD_ERROR_SAMPLEFOLDER                           = 0x06,
-    SD_ERROR_SYSTEMFILE                             = 0x07
+    SD_ERROR_SYSTEMFILE                             = 0x07,
+    SD_ERROR_FORMAT                                 = 0x08   // no FAT file system on the card (e.g. exFAT)
 } SdResult;
 
 /*----------------------------------------------------------------------------*/

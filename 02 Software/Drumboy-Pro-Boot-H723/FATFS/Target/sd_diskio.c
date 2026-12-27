@@ -38,7 +38,9 @@
  * in case of errors in either BSP_SD_ReadCpltCallback() or BSP_SD_WriteCpltCallback()
  * the value by default is as defined in the BSP platform driver otherwise 30 secs
  */
-#define SD_TIMEOUT 30 * 1000
+/* 2 s as in the application (was 30 s: a card pulled out or failing held the start for minutes) */
+#define SD_TIMEOUT (2 * 1000)
+#define SD_RETRIES 3
 
 #define SD_DEFAULT_BLOCK_SIZE 512
 
@@ -110,6 +112,8 @@ const Diskio_drvTypeDef  SD_Driver =
 };
 
 /* USER CODE BEGIN beforeFunctionSection */
+extern SD_HandleTypeDef hsd2;
+__ALIGN_BEGIN static uint8_t sdScratch[BLOCKSIZE] __ALIGN_END;  /* for buffers that are not word aligned (IDMA) */
 /* can be used to modify / undefine following code or add new code */
 /* USER CODE END beforeFunctionSection */
 
@@ -186,113 +190,71 @@ DSTATUS SD_status(BYTE lun)
   * @retval DRESULT: Operation result
   */
 
+/* Transfers as in the application's sd_diskio.c (2026-12-22): a transfer error ends the wait at once
+   (HAL_SD_ErrorCallback), a transfer that failed or timed out is aborted (the IDMA must not write into a buffer that is
+   gone, and the handle must be free again) and tried again, SD_RETRIES times in all; a card that is pulled out or does
+   not come back to TRANSFER state ends it. The D-cache is off in the bootloader: no cache maintenance. */
+
+/* status: 1 done, 2 error (set by the SDMMC2 interrupt) */
+static int SD_waitTransfer(volatile UINT *status)
+{
+  const uint32_t t0 = HAL_GetTick();
+  while ((*status == 0) && ((HAL_GetTick() - t0) < SD_TIMEOUT))
+  {
+    if (BSP_SD_IsDetected() != SD_PRESENT) break;
+  }
+  if (*status == 1) return 0;
+  HAL_SD_Abort(&hsd2);
+  return -1;
+}
+
+static int SD_recover(void)
+{
+  HAL_SD_Abort(&hsd2);
+  if (SD_CheckStatusWithTimeout(SD_TIMEOUT) < 0) return -1;
+  HAL_Delay(2);
+  return 0;
+}
+
+/* One request; the status flag is cleared before the start (a short transfer can complete inside the call). */
+static DRESULT SD_transferOnce(uint8_t write, uint8_t *buff, uint32_t sector, UINT count)
+{
+  volatile UINT *status = write ? &WriteStatus : &ReadStatus;
+  if (SD_CheckStatusWithTimeout(SD_TIMEOUT) < 0) return RES_ERROR;
+  *status = 0;
+  const uint8_t started = write ? BSP_SD_WriteBlocks_DMA((uint32_t*)buff, sector, count)
+                                : BSP_SD_ReadBlocks_DMA((uint32_t*)buff, sector, count);
+  if (started != MSD_OK)
+  {
+    HAL_SD_Abort(&hsd2);
+    return RES_ERROR;
+  }
+  if (SD_waitTransfer(status) != 0) return RES_ERROR;
+  return (SD_CheckStatusWithTimeout(SD_TIMEOUT) == 0) ? RES_OK : RES_ERROR;
+}
+
+static DRESULT SD_transfer(uint8_t write, uint8_t *buff, uint32_t sector, UINT count)
+{
+  for (uint8_t attempt = 0; attempt < SD_RETRIES; attempt++)
+  {
+    if (BSP_SD_IsDetected() != SD_PRESENT) return RES_NOTRDY;
+    if ((attempt > 0) && (SD_recover() != 0)) return RES_ERROR;
+    if (SD_transferOnce(write, buff, sector, count) == RES_OK) return RES_OK;
+  }
+  return RES_ERROR;
+}
+
 DRESULT SD_read(BYTE lun, BYTE *buff, DWORD sector, UINT count)
 {
-  DRESULT res = RES_ERROR;
-  uint32_t timeout;
-#if defined(ENABLE_SCRATCH_BUFFER)
-  uint8_t ret;
-#endif
-#if (ENABLE_SD_DMA_CACHE_MAINTENANCE == 1)
-  uint32_t alignedAddr;
-#endif
-
-  /*
-  * ensure the SDCard is ready for a new operation
-  */
-
-  if (SD_CheckStatusWithTimeout(SD_TIMEOUT) < 0)
+  (void)lun;
+  if (((uint32_t)buff & 0x3) == 0) return SD_transfer(0, buff, sector, count);
+  for (UINT i = 0; i < count; i++)
   {
-    return res;
+    const DRESULT res = SD_transfer(0, sdScratch, sector + i, 1);
+    if (res != RES_OK) return res;
+    memcpy(buff + (i * BLOCKSIZE), sdScratch, BLOCKSIZE);
   }
-
-#if defined(ENABLE_SCRATCH_BUFFER)
-  if (!((uint32_t)buff & 0x1F))
-  {
-#endif
-    if(BSP_SD_ReadBlocks_DMA((uint32_t*)buff,
-                             (uint32_t) (sector),
-                             count) == MSD_OK)
-    {
-      ReadStatus = 0;
-      /* Wait that the reading process is completed or a timeout occurs */
-      timeout = HAL_GetTick();
-      while((ReadStatus == 0) && ((HAL_GetTick() - timeout) < SD_TIMEOUT))
-      {
-      }
-      /* in case of a timeout return error */
-      if (ReadStatus == 0)
-      {
-        res = RES_ERROR;
-      }
-      else
-      {
-        ReadStatus = 0;
-        timeout = HAL_GetTick();
-
-        while((HAL_GetTick() - timeout) < SD_TIMEOUT)
-        {
-          if (BSP_SD_GetCardState() == SD_TRANSFER_OK)
-          {
-            res = RES_OK;
-#if (ENABLE_SD_DMA_CACHE_MAINTENANCE == 1)
-            /*
-            the SCB_InvalidateDCache_by_Addr() requires a 32-Byte aligned address,
-            adjust the address and the D-Cache size to invalidate accordingly.
-            */
-            alignedAddr = (uint32_t)buff & ~0x1F;
-            SCB_InvalidateDCache_by_Addr((uint32_t*)alignedAddr, count*BLOCKSIZE + ((uint32_t)buff - alignedAddr));
-#endif
-            break;
-          }
-        }
-      }
-    }
-#if defined(ENABLE_SCRATCH_BUFFER)
-  }
-    else
-    {
-      /* Slow path, fetch each sector a part and memcpy to destination buffer */
-      int i;
-
-      for (i = 0; i < count; i++) {
-        ret = BSP_SD_ReadBlocks_DMA((uint32_t*)scratch, (uint32_t)sector++, 1);
-        if (ret == MSD_OK) {
-          /* wait until the read is successful or a timeout occurs */
-
-          timeout = HAL_GetTick();
-          while((ReadStatus == 0) && ((HAL_GetTick() - timeout) < SD_TIMEOUT))
-          {
-          }
-          if (ReadStatus == 0)
-          {
-            res = RES_ERROR;
-            break;
-          }
-          ReadStatus = 0;
-
-#if (ENABLE_SD_DMA_CACHE_MAINTENANCE == 1)
-          /*
-          *
-          * invalidate the scratch buffer before the next read to get the actual data instead of the cached one
-          */
-          SCB_InvalidateDCache_by_Addr((uint32_t*)scratch, BLOCKSIZE);
-#endif
-          memcpy(buff, scratch, BLOCKSIZE);
-          buff += BLOCKSIZE;
-        }
-        else
-        {
-          break;
-        }
-      }
-
-      if ((i == count) && (ret == MSD_OK))
-        res = RES_OK;
-    }
-#endif
-
-  return res;
+  return RES_OK;
 }
 
 /* USER CODE BEGIN beforeWriteSection */
@@ -310,109 +272,15 @@ DRESULT SD_read(BYTE lun, BYTE *buff, DWORD sector, UINT count)
 
 DRESULT SD_write(BYTE lun, const BYTE *buff, DWORD sector, UINT count)
 {
-  DRESULT res = RES_ERROR;
-  uint32_t timeout;
-#if defined(ENABLE_SCRATCH_BUFFER)
-  uint8_t ret;
-  int i;
-#endif
-
-   WriteStatus = 0;
-#if (ENABLE_SD_DMA_CACHE_MAINTENANCE == 1)
-  uint32_t alignedAddr;
-#endif
-
-  if (SD_CheckStatusWithTimeout(SD_TIMEOUT) < 0)
+  (void)lun;
+  if (((uint32_t)buff & 0x3) == 0) return SD_transfer(1, (uint8_t*)buff, sector, count);
+  for (UINT i = 0; i < count; i++)
   {
-    return res;
+    memcpy(sdScratch, buff + (i * BLOCKSIZE), BLOCKSIZE);
+    const DRESULT res = SD_transfer(1, sdScratch, sector + i, 1);
+    if (res != RES_OK) return res;
   }
-
-#if defined(ENABLE_SCRATCH_BUFFER)
-  if (!((uint32_t)buff & 0x1F))
-  {
-#endif
-#if (ENABLE_SD_DMA_CACHE_MAINTENANCE == 1)
-
-    /*
-    the SCB_CleanDCache_by_Addr() requires a 32-Byte aligned address
-    adjust the address and the D-Cache size to clean accordingly.
-    */
-    alignedAddr = (uint32_t)buff &  ~0x1F;
-    SCB_CleanDCache_by_Addr((uint32_t*)alignedAddr, count*BLOCKSIZE + ((uint32_t)buff - alignedAddr));
-#endif
-
-    if(BSP_SD_WriteBlocks_DMA((uint32_t*)buff,
-                              (uint32_t)(sector),
-                              count) == MSD_OK)
-    {
-      /* Wait that writing process is completed or a timeout occurs */
-
-      timeout = HAL_GetTick();
-      while((WriteStatus == 0) && ((HAL_GetTick() - timeout) < SD_TIMEOUT))
-      {
-      }
-      /* in case of a timeout return error */
-      if (WriteStatus == 0)
-      {
-        res = RES_ERROR;
-      }
-      else
-      {
-        WriteStatus = 0;
-        timeout = HAL_GetTick();
-
-        while((HAL_GetTick() - timeout) < SD_TIMEOUT)
-        {
-          if (BSP_SD_GetCardState() == SD_TRANSFER_OK)
-          {
-            res = RES_OK;
-            break;
-          }
-        }
-      }
-    }
-#if defined(ENABLE_SCRATCH_BUFFER)
-  }
-    else
-    {
-      /* Slow path, fetch each sector a part and memcpy to destination buffer */
-#if (ENABLE_SD_DMA_CACHE_MAINTENANCE == 1)
-      /*
-      * invalidate the scratch buffer before the next write to get the actual data instead of the cached one
-      */
-      SCB_InvalidateDCache_by_Addr((uint32_t*)scratch, BLOCKSIZE);
-#endif
-
-      for (i = 0; i < count; i++)
-      {
-        WriteStatus = 0;
-
-        memcpy((void *)scratch, (void *)buff, BLOCKSIZE);
-        buff += BLOCKSIZE;
-
-        ret = BSP_SD_WriteBlocks_DMA((uint32_t*)scratch, (uint32_t)sector++, 1);
-        if (ret == MSD_OK) {
-          /* wait for a message from the queue or a timeout */
-          timeout = HAL_GetTick();
-          while((WriteStatus == 0) && ((HAL_GetTick() - timeout) < SD_TIMEOUT))
-          {
-          }
-          if (WriteStatus == 0)
-          {
-            break;
-          }
-
-        }
-        else
-        {
-          break;
-        }
-      }
-      if ((i == count) && (ret == MSD_OK))
-        res = RES_OK;
-    }
-#endif
-  return res;
+  return RES_OK;
 }
 #endif /* _USE_WRITE == 1 */
 
@@ -515,5 +383,12 @@ void BSP_SD_ErrorCallback(void)
 /* USER CODE END ErrorAbortCallbacks */
 
 /* USER CODE BEGIN lastSection */
+/* A transfer error (CRC, timeout, IDMA) ends the wait at once instead of after SD_TIMEOUT (SD_waitTransfer aborts). */
+void HAL_SD_ErrorCallback(SD_HandleTypeDef *hsd)
+{
+  (void)hsd;
+  ReadStatus = 2;
+  WriteStatus = 2;
+}
 /* can be used to modify / undefine previous code or add new code */
 /* USER CODE END lastSection */

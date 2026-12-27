@@ -1851,7 +1851,7 @@ void Lcd::clearSdFirmwareAlert() {
     // 1. ALERT AREA CLEAR
     // Fill alert rectangle with black and restore white drawing color.
     setForeColor(BLACK);
-    fillRect(360, 190, 240, 240);
+    fillRect(360, 190, 240, 250);  // down to the lower line of the title frame (y 436)
     setForeColor(WHITE);
 }
 

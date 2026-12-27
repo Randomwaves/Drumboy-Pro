@@ -4,7 +4,8 @@
 // Menu parameters (docs/shared/common-code.md, step C). A menu page is 8 parameter ids (one per tab / encoder)
 // and a ParamSource that owns the values. ParamDef is a const table in Flash: header, unit, range and flags.
 // The tab rules of docs/shared/ui-language.md live here and in TabStrip, not in each menu:
-// - value bar only on amount values: !PARAM_LIST && max - min >= kMenuBarMinSteps; bipolar when zero >= 0
+// - value bar only on amount values: !PARAM_LIST && max - min >= kMenuBarMinSteps, or PARAM_BAR (a number with fewer
+//   steps: OCTAVE, PHASE ...; never on names); bipolar when zero >= 0
 // - encoder step: clamp at min / max, or wrap with PARAM_WRAP
 
 #include <stdint.h>
@@ -19,7 +20,8 @@ const uint8_t kFreeTab                              = 0xFE;     // tab area draw
 enum ParamFlags : uint8_t {
     PARAM_WRAP                                      = 0x01,     // step past max -> min (lists, ON / OFF)
     PARAM_LIST                                      = 0x02,     // list / identity value: no bar even with >= 12 steps
-    PARAM_ALT                                       = 0x04      // ADD + encoder changes a 2nd value (LFO / MOD assignment, EQ frequency ...)
+    PARAM_ALT                                       = 0x04,     // ADD + encoder changes a 2nd value (LFO / MOD assignment, EQ frequency ...)
+    PARAM_BAR                                       = 0x08      // numeric value: bar even with < kMenuBarMinSteps steps (not for names)
 };
 
 struct ParamDef {
@@ -31,7 +33,11 @@ struct ParamDef {
     uint8_t flags;                                  // ParamFlags
 };
 
-inline bool paramHasBar(const ParamDef& d) { return !(d.flags & PARAM_LIST) && ((d.max - d.min) >= kMenuBarMinSteps); }
+inline bool paramHasBar(const ParamDef& d) {
+    if (d.max <= d.min) return false;
+    if (d.flags & PARAM_BAR) return true;
+    return !(d.flags & PARAM_LIST) && ((d.max - d.min) >= kMenuBarMinSteps);
+}
 
 // One encoder detent: clamp, or wrap with PARAM_WRAP.
 inline int16_t paramStep(const ParamDef& d, int16_t value, int8_t dir) {

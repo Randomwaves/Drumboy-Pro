@@ -300,6 +300,7 @@ class Controller {
     uint8_t fileSlotState[kFileLibrarySize] = {};       // FileStatus of every FILE slot (library scan, each slot check): the slot map
     uint8_t drumkitSlotState[kDrumkitLibrarySize] = {}; // the same for DRUMKIT
     uint8_t slotMapDrawn[kSlotMapSize] = {};            // what each slot-map cell shows (state | 0x80 selected), 0xFF = draw it
+    bool slotMapShown = false;                          // the slot map is on screen (FILE <-> DRUMKIT redraws only changed cells)
 
     /* Transition & Animation Flags ------------------------------ */
 
@@ -450,7 +451,6 @@ class Controller {
     void encoder_test();
 
     void encoder_enable();
-    void encoder_disable();
 
     void encoder_selectBank(uint8_t bankNum_);
     void encoder_setGlobalFunction(uint8_t bankNum_, uint8_t encoderNum_, EncoderFunc function_);
@@ -559,6 +559,10 @@ class Controller {
     bool file_writeDefaultExt(bool project_, uint8_t version_, const uint8_t* main_ = nullptr);  // main_: converter (format-1 main block)
     bool file_writeEmptySongs();                                        // empty song blocks, format kFileFormatVersion
     bool file_copy(const char* from_, const char* to_);
+    FRESULT file_remove(const char* name_);
+    int8_t file_dropTwin(const char* newName_, const char* slot_);
+    bool file_place(const char* newName_, const char* slot_);
+    bool file_finishSwap();
     bool file_openSave();
     bool file_commitSave(const char* slotName_, bool written_);
     int8_t file_convertOne(const char* name_, const char* backup_, const char* ref_, bool project_);
@@ -582,6 +586,7 @@ class Controller {
     SdResult sd_loadDrumkit(uint8_t kitNum_);
     SdResult sd_saveDrumkit(uint8_t kitNum_);
     SdResult sd_clearDrumkit(uint8_t kitNum_);
+    int16_t sd_findInLibrary(uint16_t count_, int16_t hint_, const char* name_);
     SdResult sd_checkSamplesInUse();
     FRESULT sd_createDirectory(const char* path);
     FRESULT sd_deleteDirectory(const char* path);
@@ -628,9 +633,6 @@ class Controller {
     void lcd_drawEncoderBox(uint8_t encoderNum_);
     void lcd_drawFileBox(uint8_t menuTab_, FileStatus status_);
     void lcd_clearMenuTab(uint8_t menuTab_);
-    void lcd_clearHeader(uint8_t menuTab_);
-    void lcd_clearData(uint8_t menuTab_);
-    void lcd_clearEncoderBox(uint8_t encoderNum_);
     void lcd_clearFileBox(uint8_t menuTab_);
     void lcd_clearTextBox(uint8_t menuTab_);
     void lcd_clearSignBox(uint8_t menuTab_);
@@ -673,7 +675,6 @@ class Controller {
     void lcd_drawFlowLfoRow(uint8_t lfoNum_, bool full_);
     void lcd_flowBoxGeometry(uint8_t id_, uint16_t& x_, uint16_t& y_, uint16_t& w_, uint16_t& h_, bool& global_);
     bool lcd_flowState(uint8_t id_, char label_[11], bool& bipolar_);
-    bool lcd_flowSelected(uint8_t id_);
     float lcd_flowValue(uint8_t id_, float u_);
     uint32_t lcd_flowKey(uint8_t id_);
     uint32_t lcd_flowLfoKey(uint8_t lfoNum_);
@@ -685,10 +686,7 @@ class Controller {
     void lcd_drawMenuBar(uint8_t menuTab_);
     void lcd_drawSelectIcon(uint8_t menuTab_, bool on_);
     void lcd_setMenuHeaderState(RGB16Color color_);
-    void lcd_setMenuDataState(RGB16Color color_);
     void lcd_setMenuNumState(RGB16Color color_);
-    void lcd_setMenuTextState(RGB16Color color_);
-    void lcd_setMenuSignState(RGB16Color color_);
     void lcd_setLayerTabState(uint8_t layerNum_);
     // Global menu functions
     void lcd_drawGlobalMenu();
@@ -770,13 +768,8 @@ class Controller {
     bool layerLooped(uint8_t layerNum_) const;                          // own loop shorter than the song, or a shift
     uint16_t layerDataPos(uint8_t layerNum_, uint16_t songPos_) const;  // song position -> position in the layer's beats
     uint16_t layerRecordInterval(uint8_t layerNum_, uint16_t songPos_) const;  // where a hit played now is stored
-    uint8_t layerSong_loopSteps(uint8_t layerNum_) const;               // shown SONG LOOP (the song length when off)
-    void layerSong_setLoop(uint8_t layerNum_, int16_t steps_);
-    void layerSong_stepLoop(uint8_t layerNum_, int8_t dir_);
     // SONG SWING of a layer (2026-11-27, replaces LENGTH): 0 = RHYTHM SWING, else 50 - 75 % on the RHYTHM SWING GRID
-    void layerSong_stepShift(uint8_t layerNum_, int8_t dir_);
     void layerSong_clampLoop(uint8_t layerNum_);                       // after MEASURE / BAR changes
-    void layerSong_loopChanged(uint8_t layerNum_, bool redraw_);       // play pointer (+ song row for SONG LOOP) after a change
     void lcd_drawLoopMark(uint8_t layerNum_);                          // CYAN mark at the end of the layer's loop
     int16_t loopMarkX[kLayerLibrarySize] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};  // x of the drawn loop mark (-1 = none)
     void lcd_drawLayerInstSynthPage(uint8_t layerNum_, uint8_t page_);
@@ -816,8 +809,6 @@ class Controller {
     void lcd_drawPlayLoopDim(bool redrawn_);                            // LOOP START / END: play line outside the loop GRAY_35
     uint16_t playDimX0 = 0;                                             // dimmed part on screen: [0, playDimX0) and [playDimX1, kPlayWidth)
     uint16_t playDimX1 = kPlayWidth;
-    void lcd_redrawPlay();
-    void lcd_cleanEndPlay();
     void lcd_invertPlayColor();
     void lcd_resetPlayColor();
     // Song functions
@@ -827,7 +818,6 @@ class Controller {
     void lcd_clearBeat(uint8_t layerNum_, uint8_t bankNum_, uint8_t beatNum_);
     void lcd_drawSong(uint8_t layerNum_, uint8_t bankNum, bool clear_ = true);
     void lcd_clearSong(uint8_t layerNum_, uint8_t bankNum);
-    void lcd_clearInterval(uint8_t layerNum_, uint8_t bankNum, uint16_t startInterval_, uint16_t endInterval_);
 
     /* Menu Functions -------------------------------------------- */
 
@@ -1124,8 +1114,6 @@ class Controller {
     void layerSong_select(uint8_t layerNum_, uint8_t bankNum_);
     void layerSong_reset(uint8_t layerNum_, uint8_t bankNum_);
 
-    void layerSong_menuRight();
-    void layerSong_menuLeft();
     void layerSong_menuUp(uint8_t tab_);
     void layerSong_menuDown(uint8_t tab_);
 

@@ -1,6 +1,7 @@
 #include "Controller.h"
 #include "FileConvert.h"
 #include "ProductGraphs.h"
+#include "../Global/MenuIcon.h"
 
 // Holds the sequencer (TIM15) off the beats while a song edit rewrites them. 2026-11-27 review: the hold used to disable
 // the TIM15 interrupt, and a hold longer than one tick (the edits redraw the lanes / the graph inside it) lost every tick
@@ -46,7 +47,17 @@ class LcdPanelSurface : public panel::Surface {
    public:
     Lcd* lcd = nullptr;
 
-    void column(int16_t x, int16_t y, const panel::Color* colors, uint16_t n) override { lcd->drawColumn(x, y, colors, n); }
+    // CYAN_DARK of the panel graphs (fills) is drawn as kPanelFill (user 2026-12-20, as Synthgirl MW)
+    void column(int16_t x, int16_t y, const panel::Color* colors, uint16_t n) override {
+        while (n > 0) {
+            const uint16_t m = (n > kColumnChunk) ? kColumnChunk : n;
+            for (uint16_t i = 0; i < m; i++) buf[i] = (colors[i] == panel::kCyanDark) ? kPanelFill : colors[i];
+            lcd->drawColumn(x, y, buf, m);
+            colors += m;
+            y += m;
+            n -= m;
+        }
+    }
 
     void text(panel::Font font, panel::Align align, panel::Color color, const char* text, uint16_t len, int16_t x, int16_t y) override {
         lcd->setFont((font == panel::FONT_SMALL) ? FONT_05x07 : FONT_07x09);
@@ -55,6 +66,10 @@ class LcdPanelSurface : public panel::Surface {
         lcd->setForeColor(color);
         lcd->drawText(text, len, x, y);
     }
+
+   private:
+    static const uint16_t kColumnChunk = 256;
+    panel::Color buf[kColumnChunk];
 };
 
 static LcdPanelSurface panelSurface;
@@ -768,7 +783,14 @@ void Controller::update() {
         // (a second On without an Off left notes hanging on polyphonic receivers); an Off + On of one pass is the old
         // note ending and the new one starting (it was sent On, Off: the new note was cut).
         static bool midiNoteOpen[kLayerLibrarySize] = {};
+        static uint8_t midiNoteOff[kLayerLibrarySize][3] = {};  // the Off that ends the open note: channel and key as sent
         for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
+            // MIDI OUT left NOTE or changed its channel while the note sounds: end it on the channel it was sent on (it
+            // stayed on at the receiver, 2026-12-22). A full TX ring tries again on the next pass.
+            if (midiNoteOpen[i] && (!io.midi.txNotes || (midiNoteOff[i][0] != (uint8_t)(0x80 + io.midi.txChannel)))) {
+                if (!enqueueMidiTx(midiNoteOff[i], 3)) continue;
+                midiNoteOpen[i] = false;
+            }
             const uint32_t primaskMidi = __get_PRIMASK();
             __disable_irq();
             const bool on = io.midi.txTriggerNoteOn[i];
@@ -777,10 +799,7 @@ void Controller::update() {
             io.midi.txTriggerNoteOff[i] = false;
             __set_PRIMASK(primaskMidi);
             if (!on && !off) continue;
-            if (!io.midi.txNotes) {
-                midiNoteOpen[i] = false;
-                continue;
-            }
+            if (!io.midi.txNotes) continue;
             const uint8_t noteOn[3] = {(uint8_t)(0x90 + io.midi.txChannel), io.midi.txData[i], 0x64};
             const uint8_t noteOff[3] = {(uint8_t)(0x80 + io.midi.txChannel), io.midi.txData[i], 0x64};
             // a full TX ring keeps whatever was not sent for the next pass
@@ -792,6 +811,7 @@ void Controller::update() {
                 }
                 if (!midiNoteOpen[i] && enqueueMidiTx(noteOn, 3)) {
                     midiNoteOpen[i] = true;
+                    memcpy(midiNoteOff[i], noteOff, 3);
                     if (off && !wasOpen) {                         // a note shorter than one pass: On, then Off
                         if (enqueueMidiTx(noteOff, 3)) midiNoteOpen[i] = false;
                         else keepOff = true;
@@ -3488,14 +3508,6 @@ void Controller::encoder_enable() {
     encoderActive = true;
 }
 
-void Controller::encoder_disable() {
-    /// @brief Disables encoder event processing.
-    /// Prevents encoder read/action pipeline from consuming hardware events.
-
-    // 1. STATE UPDATE
-    encoderActive = false;
-}
-
 void Controller::encoder_selectBank(uint8_t bankNum_) {
     /// @brief Selects active global encoder bank and refreshes mappings/UI.
     /// Applies bank-level function table to all encoders.
@@ -5153,9 +5165,100 @@ bool Controller::file_copy(const char* from_, const char* to_) {
         ok = (f_write(&dst, buf, br, &bw) == FR_OK) && (bw == br);
     }
     const bool sizes = dstOpen && (f_size(&src) == f_size(&dst));
-    if (dstOpen) f_close(&dst);
+    if (dstOpen) ok = (f_close(&dst) == FR_OK) && ok;  // the last sectors and the directory entry are written here
     f_close(&src);
     return ok && sizes;
+}
+
+FRESULT Controller::file_remove(const char* name_) {
+    /// @brief f_unlink that also removes a read-only file (attribute set on a computer): one such slot refused its swap
+    /// and with it every later save and clear (2026-12-22).
+    FRESULT result = f_unlink(name_);
+    if ((result == FR_DENIED) && (f_chmod(name_, 0, AM_RDO) == FR_OK)) result = f_unlink(name_);
+    return result;
+}
+
+int8_t Controller::file_dropTwin(const char* newName_, const char* slot_) {
+    /// @brief f_rename writes the new directory entry first and removes the old one after it. Power lost (or a card error)
+    /// between the two leaves both names on the same clusters: the slot is complete, but deleting or overwriting either
+    /// name frees the data of the other (2026-12-22, found with a power-cut test on a PC). Then only the entry newName_
+    /// is removed (first cut off from the clusters). Returns 1 when the slot is complete, 0 when the two are not twins,
+    /// -1 on a card error (touch neither). sd.file and convertFile must be closed.
+    FIL& file = convertFile;
+    const FRESULT slotOpened = f_open(&file, slot_, FA_READ);
+    if ((slotOpened == FR_NO_FILE) || (slotOpened == FR_NO_PATH)) return 0;
+    if (slotOpened != FR_OK) return -1;
+    const DWORD cluster = file.obj.sclust;
+    f_close(&file);
+
+    const FRESULT newOpened = f_open(&file, newName_, FA_READ | FA_WRITE);
+    if ((newOpened == FR_NO_FILE) || (newOpened == FR_NO_PATH)) return 1;  // renamed after all, only the last write reported an error
+    if (newOpened != FR_OK) return -1;
+    const bool cutOff = (file.obj.sclust == 0);  // an earlier try got this far (a complete new file is never empty)
+    if (!cutOff && (file.obj.sclust != cluster)) {
+        f_close(&file);
+        return 0;
+    }
+    file.obj.sclust = 0;
+    file.obj.objsize = 0;
+    file.flag |= 0x40;  // FA_MODIFIED (ff.c): f_close writes the entry
+    if (f_close(&file) != FR_OK) return -1;
+    f_unlink(newName_);
+    return 1;
+}
+
+bool Controller::file_place(const char* newName_, const char* slot_) {
+    /// @brief Gives a finished file the name of its slot (already removed). When the rename is refused the file is copied.
+    if (f_rename(newName_, slot_) == FR_OK) return true;
+    const int8_t twin = file_dropTwin(newName_, slot_);
+    if (twin != 0) return twin == 1;
+    return file_copy(newName_, slot_);
+}
+
+bool Controller::file_finishSwap() {
+    /// @brief Finishes the slot swap named in save.job (file_commitSave): power was lost or the card failed between the
+    /// removal of the slot and the rename. save.job is written only after save.new was complete, so save.new replaces
+    /// the slot named in it. Without save.job, save.new is a save that did not finish writing: the slot still has its
+    /// previous content. Returns false when the swap is still open (card error): save.new may then be the only copy of
+    /// the slot, so both files stay for the next try. sd.file must be closed.
+    char jobName[40], newName[40], slot[50] = {0};
+    snprintf(jobName, sizeof(jobName), "%s/save.job", kFileBackupFolder);
+    snprintf(newName, sizeof(newName), "%s/save.new", kFileBackupFolder);
+    UINT br = 0;
+    const FRESULT job = f_open(&convertFile, jobName, FA_READ);
+    if (job == FR_OK) {
+        const FRESULT read = f_read(&convertFile, slot, sizeof(slot) - 1, &br);
+        f_close(&convertFile);
+        if (read != FR_OK) return false;  // the name is not known now
+        // only a complete slot name of ours is acted on (an incomplete one: the slot was not touched yet)
+        const size_t len = strlen(slot);
+        const bool project = (strncmp(slot, kFileStart, strlen(kFileStart)) == 0) && (len == (strlen(kFileStart) + 3 + strlen(kFileEnd))) &&
+                             (strcmp(slot + len - strlen(kFileEnd), kFileEnd) == 0);
+        const bool drumkit = (strncmp(slot, kDrumkitStart, strlen(kDrumkitStart)) == 0) && (len == (strlen(kDrumkitStart) + 3 + strlen(kDrumkitEnd))) &&
+                             (strcmp(slot + len - strlen(kDrumkitEnd), kDrumkitEnd) == 0);
+        if (project || drumkit) {
+            const FRESULT opened = f_open(&convertFile, newName, FA_READ);
+            if (opened == FR_OK) {
+                f_close(&convertFile);
+                const int8_t twin = file_dropTwin(newName, slot);
+                if (twin < 0) return false;
+                if (twin == 0) {
+                    const FRESULT removed = file_remove(slot);
+                    if ((removed != FR_OK) && (removed != FR_NO_FILE)) return false;
+                    // rename refused: copied into place (with only the rename retried, the swap never finished and
+                    // file_openSave refused every save; Synthgirl review 2026-11-29)
+                    if (!file_place(newName, slot)) return false;
+                }
+            } else if (opened != FR_NO_FILE) {
+                return false;  // save.new may be there but unreadable now
+            }
+        }
+        if (f_unlink(jobName) != FR_OK) return false;  // before save.new: a job without its file is harmless
+    } else if ((job != FR_NO_FILE) && (job != FR_NO_PATH)) {
+        return false;  // the job may be there but unreadable now
+    }
+    f_unlink(newName);
+    return true;
 }
 
 bool Controller::file_openSave() {
@@ -5163,14 +5266,13 @@ bool Controller::file_openSave() {
     /// (System/Backup/save.new, in sd.file). The slot itself is replaced by file_commitSave() only
     /// after this file is complete, so a power loss or a pulled card during a save never leaves a
     /// half-written slot: the previous version stays until the new one is whole.
-    char newName[40], jobName[40];
+    char newName[40];
     snprintf(newName, sizeof(newName), "%s/save.new", kFileBackupFolder);
-    snprintf(jobName, sizeof(jobName), "%s/save.job", kFileBackupFolder);
     f_mkdir(kFileBackupFolder);  // FR_EXIST when it is already there
     // a swap that could not be finished (save.job left): save.new may be the only copy of that slot, so no new save /
-    // clear may overwrite it; the next start finishes the swap (2026-11-29 review)
-    FILINFO info;
-    if (f_stat(jobName, &info) == FR_OK) return false;
+    // clear may overwrite it; the swap is finished first, else this save is refused (2026-11-29 review, 2026-12-22).
+    // When this returns false the caller must not call file_commitSave (it would delete that copy).
+    if (!file_finishSwap()) return false;
     return f_open(&sd.file, newName, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK;
 }
 
@@ -5178,7 +5280,7 @@ bool Controller::file_commitSave(const char* slotName_, bool written_) {
     /// @brief Puts a finished save.new in place of the slot (unlink + rename), or drops it when the
     /// write failed (the slot keeps its previous content). sd.file must be closed. The slot name is
     /// noted in save.job first: if power is lost between unlink and rename, sd_convertOldFiles()
-    /// finishes the swap at the next start.
+    /// (file_finishSwap) finishes the swap at the next start.
     char newName[40], jobName[40];
     UINT bw = 0;
     snprintf(newName, sizeof(newName), "%s/save.new", kFileBackupFolder);
@@ -5200,20 +5302,21 @@ bool Controller::file_commitSave(const char* slotName_, bool written_) {
         return false;
     }
 
-    const FRESULT removed = f_unlink(slotName_);
+    const FRESULT removed = file_remove(slotName_);
     if ((removed == FR_OK) || (removed == FR_NO_FILE)) {
-        if (f_rename(newName, slotName_) == FR_OK) {
-            f_unlink(jobName);
+        if (file_place(newName, slotName_)) {
+            if (f_unlink(jobName) == FR_OK) f_unlink(newName);  // (there only after a copy)
             return true;
         }
-        // rename refused: copy the new file into place instead
-        if (file_copy(newName, slotName_)) {
-            f_unlink(newName);
-            f_unlink(jobName);
-            return true;
+    } else {
+        // not removed: the slot that is still there keeps its previous content, the save is dropped
+        FILINFO info;
+        if (f_stat(slotName_, &info) == FR_OK) {
+            if (f_unlink(jobName) == FR_OK) f_unlink(newName);
+            return false;
         }
     }
-    // save.new and save.job stay: the swap is tried again at the next start
+    // save.new and save.job stay: the swap is tried again at the next save or start
     return false;
 }
 
@@ -5225,7 +5328,9 @@ int8_t Controller::file_convertOne(const char* name_, const char* backup_, const
     /// (System/Backup/convert.new) and only then replaces it (unlink + rename), so a power loss or a pulled card never
     /// leaves a half-written slot. Filled slots keep a backup copy (System/Backup/File or System/Backup/Drumkit, same
     /// name). Returns 1 converted, 0 nothing to do (already current, unreadable or foreign file), 2 slot file missing,
-    /// 3 empty format-1 slot (the caller writes a cleared slot, the same file as CLEAR), -1 error (the original is kept).
+    /// 3 empty format-1 slot (the caller writes a cleared slot, the same file as CLEAR), -1 error (the original is kept),
+    /// -2 card error with the slot gone: convert.new + convert.job hold it, nothing else may be converted before the
+    /// next start puts it back.
     uint8_t mainBlock[kFileMainSize];
     FIL& src = convertFile;  // closed before every file_copy() call
     char header[kFileHeaderSize + 1] = {0};
@@ -5324,21 +5429,22 @@ int8_t Controller::file_convertOne(const char* name_, const char* backup_, const
             ok = (f_close(&src) == FR_OK) && ok;
         }
     }
-    if (ok) ok = (f_unlink(name_) == FR_OK);
     if (ok) {
-        if (f_rename(newName, name_) == FR_OK) {
-            f_unlink(jobName);
+        if (file_remove(name_) == FR_OK) {
+            if (!file_place(newName, name_)) {
+                // not a half-written slot: a missing one is restored from convert.new at the next start
+                if (file_dropTwin(newName, name_) == 0) f_unlink(name_);
+                return -2;
+            }
+            if (f_unlink(jobName) == FR_OK) f_unlink(newName);  // (there only after a copy)
             return 1;
         }
-        // rename refused: copy the new file into place instead, else put the original back
-        const bool placed = file_copy(newName, name_);
-        if (!placed) file_copy(backup_, name_);
-        f_unlink(newName);
-        f_unlink(jobName);
-        return placed ? 1 : -1;
+        // not removed: the original stays, unless the card error came after its entry was gone
+        FILINFO info;
+        if (f_stat(name_, &info) != FR_OK) return -2;
     }
-    f_unlink(newName);
     f_unlink(jobName);
+    f_unlink(newName);
     return -1;
 }
 
@@ -5365,60 +5471,37 @@ void Controller::sd_convertOldFiles(bool showProgress_) {
         // convert.new may be the only copy of a slot: it is removed only once the slot exists
         // again (or there was nothing to restore). On a card error both stay for the next boot.
         bool settled = true;
-        if (f_open(&convertFile, jobName, FA_READ) == FR_OK) {
-            const bool read = (f_read(&convertFile, slot, sizeof(slot) - 1, &br) == FR_OK) && (br > 1);
+        const FRESULT job = f_open(&convertFile, jobName, FA_READ);
+        if (job == FR_OK) {
+            const FRESULT read = f_read(&convertFile, slot, sizeof(slot) - 1, &br);
             f_close(&convertFile);
-            if (read) {
+            if (read != FR_OK) {
+                settled = false;
+            } else if (br > 1) {
                 const FRESULT r = f_open(&convertFile, slot, FA_READ);
                 if (r == FR_OK) {
                     f_close(&convertFile);
+                    settled = (file_dropTwin(newName, slot) >= 0);  // power lost inside the rename: both names, one file
                 } else if (r == FR_NO_FILE) {
-                    const FRESULT moved = f_rename(newName, slot);
-                    settled = (moved == FR_OK) || (moved == FR_NO_FILE);
+                    FILINFO info;
+                    const FRESULT there = f_stat(newName, &info);
+                    settled = (there == FR_NO_FILE) || ((there == FR_OK) && file_place(newName, slot));
+                    if (!settled && (file_dropTwin(newName, slot) == 0)) f_unlink(slot);  // a half-written copy: stays missing
                 } else {
                     settled = false;
                 }
             }
-            if (settled) f_unlink(jobName);
+            if (settled) settled = (f_unlink(jobName) == FR_OK);
+        } else if ((job != FR_NO_FILE) && (job != FR_NO_PATH)) {
+            settled = false;
         }
-        if (settled) f_unlink(newName);  // leftover of an interrupted conversion (the original is still in place)
+        if (!settled) return;  // the slot is missing: the loop below would write an empty one in its place
+        f_unlink(newName);  // leftover of an interrupted conversion (the original is still in place)
     }
 
-    // Power loss during the swap of a save (file_commitSave): save.job is written only after
-    // save.new was complete, so save.new replaces the slot named in it. Without save.job, save.new
-    // is a save that did not finish writing: the slot still has its previous content.
-    {
-        char jobName[40], newName[40], slot[50] = {0};
-        snprintf(jobName, sizeof(jobName), "%s/save.job", kFileBackupFolder);
-        snprintf(newName, sizeof(newName), "%s/save.new", kFileBackupFolder);
-        UINT br = 0;
-        bool settled = true;
-        if (f_open(&convertFile, jobName, FA_READ) == FR_OK) {
-            const bool read = (f_read(&convertFile, slot, sizeof(slot) - 1, &br) == FR_OK) && (br > 1);
-            f_close(&convertFile);
-            // only a complete slot name of ours is acted on
-            const size_t len = strlen(slot);
-            const bool project = read && (strncmp(slot, kFileStart, strlen(kFileStart)) == 0) && (len == (strlen(kFileStart) + 3 + strlen(kFileEnd))) &&
-                                 (strcmp(slot + len - strlen(kFileEnd), kFileEnd) == 0);
-            const bool drumkit = read && (strncmp(slot, kDrumkitStart, strlen(kDrumkitStart)) == 0) && (len == (strlen(kDrumkitStart) + 3 + strlen(kDrumkitEnd))) &&
-                                 (strcmp(slot + len - strlen(kDrumkitEnd), kDrumkitEnd) == 0);
-            if (project || drumkit) {
-                const FRESULT opened = f_open(&convertFile, newName, FA_READ);
-                if (opened == FR_OK) {
-                    f_close(&convertFile);
-                    const FRESULT removed = f_unlink(slot);
-                    settled = ((removed == FR_OK) || (removed == FR_NO_FILE)) && (f_rename(newName, slot) == FR_OK);
-                    // rename refused again: copy it into place, as file_commitSave does (with only the rename retried, the
-                    // swap never finished and file_openSave refused every save; Synthgirl review 2026-11-29)
-                    if (!settled && ((removed == FR_OK) || (removed == FR_NO_FILE)) && file_copy(newName, slot)) settled = true;
-                } else if (opened != FR_NO_FILE) {
-                    settled = false;  // save.new may be there but unreadable now: keep both for the next start (it was deleted)
-                }
-            }
-            if (settled) f_unlink(jobName);
-        }
-        if (settled) f_unlink(newName);
-    }
+    // Power loss or a card error during the swap of a save (file_commitSave). Not finished: the slot may be missing, and the
+    // loop below would write an empty one over the copy in save.new; everything stays for the next start.
+    if (!file_finishSwap()) return;
 
     uint8_t failed = 0;
     uint8_t converted = 0;
@@ -5445,6 +5528,7 @@ void Controller::sd_convertOldFiles(bool showProgress_) {
             }
             if (sd_detect() != SD_OK) return;  // card removed: stop (unconverted files stay format 1)
             const int8_t result = file_convertOne(name, backup, project ? kFileRef : kDrumkitRef, project);
+            if (result == -2) return;  // card error: this slot is in convert.new until the next start
             if (result < 0) failed++;
             if (result == 1) converted++;
             if (result == 3) {
@@ -6666,7 +6750,8 @@ SdResult Controller::sd_saveFile(uint8_t fileNum_) {
     // 5. FILE WRITE PIPELINE
     // Write header, drumkit block, song blocks, and EOF marker.
     if (sd_checkFile(fileNum_) == SD_OK) {
-        if (file_openSave()) {  // System/Backup/save.new; replaces the slot below, once complete
+        const bool saveOpen = file_openSave();  // System/Backup/save.new; replaces the slot below, once complete
+        if (saveOpen) {
             if (f_write(&sd.file, kFileRef, strlen(kFileRef), &sd.byteswritten) == FR_OK) {
                 // 5.1 DRUMKIT BLOCK WRITE
                 // Stream encoded drumkit payload in 512-byte chunks.
@@ -6744,8 +6829,9 @@ SdResult Controller::sd_saveFile(uint8_t fileNum_) {
         // the file on the card is not complete.
         if (f_close(&sd.file) != FR_OK) result = SD_ERROR;
 
-        // Atomic save: the slot is replaced only by a complete file (file_commitSave).
-        result = file_commitSave(fileName, (result == SD_OK)) ? SD_OK : SD_ERROR;
+        // Atomic save: the slot is replaced only by a complete file (file_commitSave). Not opened: nothing to commit, and
+        // save.new may hold the only copy of another slot (file_openSave).
+        result = (saveOpen && file_commitSave(fileName, (result == SD_OK))) ? SD_OK : SD_ERROR;
     }
 
     // 6. INPUT RESTORATION
@@ -6781,7 +6867,8 @@ SdResult Controller::sd_clearFile(uint8_t fileNum_) {
     // 3. FILE RE-CREATION
     // Re-create the target slot to wipe any previous project data.
     if (sd_checkFile(fileNum_) == SD_OK) {
-        if (file_openSave()) {  // System/Backup/save.new; replaces the slot below, once complete
+        const bool saveOpen = file_openSave();  // System/Backup/save.new; replaces the slot below, once complete
+        if (saveOpen) {
             // 4. HEADER WRITE
             // Write standard project signature header.
             if (f_write(&sd.file, kFileRef, strlen(kFileRef), &sd.byteswritten) == FR_OK) {
@@ -6831,8 +6918,9 @@ SdResult Controller::sd_clearFile(uint8_t fileNum_) {
         // the file on the card is not complete.
         if (f_close(&sd.file) != FR_OK) result = SD_ERROR;
 
-        // Atomic save: the slot is replaced only by a complete file (file_commitSave).
-        result = file_commitSave(fileName, (result == SD_OK)) ? SD_OK : SD_ERROR;
+        // Atomic save: the slot is replaced only by a complete file (file_commitSave). Not opened: nothing to commit, and
+        // save.new may hold the only copy of another slot (file_openSave).
+        result = (saveOpen && file_commitSave(fileName, (result == SD_OK))) ? SD_OK : SD_ERROR;
     }
 
     // 6. INPUT RESTORATION
@@ -7423,7 +7511,8 @@ SdResult Controller::sd_saveDrumkit(uint8_t kitNum_) {
     // 5. FILE WRITE PIPELINE
     // Write header, drumkit block, and EOF marker.
     if (sd_checkDrumkit(kitNum_) == SD_OK) {
-        if (file_openSave()) {  // System/Backup/save.new; replaces the slot below, once complete
+        const bool saveOpen = file_openSave();  // System/Backup/save.new; replaces the slot below, once complete
+        if (saveOpen) {
             if (f_write(&sd.file, kDrumkitRef, strlen(kDrumkitRef), &sd.byteswritten) == FR_OK) {
                 // 5.1 DRUMKIT BLOCK WRITE
                 // Stream encoded drumkit payload in 512-byte chunks.
@@ -7459,8 +7548,9 @@ SdResult Controller::sd_saveDrumkit(uint8_t kitNum_) {
         // the file on the card is not complete.
         if (f_close(&sd.file) != FR_OK) result = SD_ERROR;
 
-        // Atomic save: the slot is replaced only by a complete file (file_commitSave).
-        result = file_commitSave(drumkitName, (result == SD_OK)) ? SD_OK : SD_ERROR;
+        // Atomic save: the slot is replaced only by a complete file (file_commitSave). Not opened: nothing to commit, and
+        // save.new may hold the only copy of another slot (file_openSave).
+        result = (saveOpen && file_commitSave(drumkitName, (result == SD_OK))) ? SD_OK : SD_ERROR;
     }
 
     // 6. INPUT RESTORATION
@@ -7496,7 +7586,8 @@ SdResult Controller::sd_clearDrumkit(uint8_t kitNum_) {
     // 3. FILE RE-CREATION
     // Re-create the target slot to wipe any previous drumkit data.
     if (sd_checkDrumkit(kitNum_) == SD_OK) {
-        if (file_openSave()) {  // System/Backup/save.new; replaces the slot below, once complete
+        const bool saveOpen = file_openSave();  // System/Backup/save.new; replaces the slot below, once complete
+        if (saveOpen) {
             // 4. HEADER WRITE
             // Write standard drumkit signature header.
             if (f_write(&sd.file, kDrumkitRef, strlen(kDrumkitRef), &sd.byteswritten) == FR_OK) {
@@ -7543,8 +7634,9 @@ SdResult Controller::sd_clearDrumkit(uint8_t kitNum_) {
         // the file on the card is not complete.
         if (f_close(&sd.file) != FR_OK) result = SD_ERROR;
 
-        // Atomic save: the slot is replaced only by a complete file (file_commitSave).
-        result = file_commitSave(drumkitName, (result == SD_OK)) ? SD_OK : SD_ERROR;
+        // Atomic save: the slot is replaced only by a complete file (file_commitSave). Not opened: nothing to commit, and
+        // save.new may hold the only copy of another slot (file_openSave).
+        result = (saveOpen && file_commitSave(drumkitName, (result == SD_OK))) ? SD_OK : SD_ERROR;
     }
 
     // 6. INPUT RESTORATION
@@ -7553,14 +7645,32 @@ SdResult Controller::sd_clearDrumkit(uint8_t kitNum_) {
     return result;
 }
 
+int16_t Controller::sd_findInLibrary(uint16_t count_, int16_t hint_, const char* name_) {
+    /// @brief Index of an instrument / sample name in the open library file (sd.file: 25 byte header, 32 byte names), -1 when it
+    /// is not there. hint_ (the index before) is tried first: the usual case, nothing was added or removed.
+    char entry[kFileNameSize];
+    UINT br = 0;
+    if ((hint_ >= 0) && (hint_ < (int16_t)count_) && (f_lseek(&sd.file, 25 + ((FSIZE_t)hint_ * kFileNameSize)) == FR_OK) &&
+        (f_read(&sd.file, entry, kFileNameSize, &br) == FR_OK) && (br == kFileNameSize) && (strncmp(entry, name_, kFileNameSize) == 0)) return hint_;
+    if (f_lseek(&sd.file, 25) != FR_OK) return -1;
+    for (uint16_t i = 0; i < count_; i++) {
+        if ((f_read(&sd.file, entry, kFileNameSize, &br) != FR_OK) || (br != kFileNameSize)) return -1;
+        if (strncmp(entry, name_, kFileNameSize) == 0) return (int16_t)i;
+    }
+    return -1;
+}
+
 SdResult Controller::sd_checkSamplesInUse() {
     /// @brief Cross-checks active instrument and sample selections against SD index files.
-    /// Clears invalid references and reports missing assets to the user.
+    /// Clears invalid references and reports missing assets to the user. The names count, not the positions: folders or
+    /// samples added / removed on a computer move the indexes, and the layers follow them (they were unloaded as
+    /// missing, and a later SAVE made that permanent; 2026-12-22).
 
     uint8_t missingSampleCount = 0;
     bool instMissing[kLayerLibrarySize] = {false};
     bool sampleMissing[kLayerLibrarySize] = {false};
-    char buffer[kFileNameSize];
+    int16_t instBefore[kLayerLibrarySize];
+    int16_t sampleBefore[kLayerLibrarySize];
     char pathBuffer[64];
 
     // 1. INPUT PROTECTION
@@ -7570,45 +7680,38 @@ SdResult Controller::sd_checkSamplesInUse() {
     // 2. INSTRUMENT INDEX VALIDATION
     // Verify loaded instrument references against the master instrument index.
     if (f_open(&sd.file, "System/Data/Inst.lib", FA_READ) == FR_OK) {
-        const uint32_t headerOffset = 25;
+        // All lookups first: the reset below reopens sd.file for other files.
         for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
             Layer& layer = layerLibrary[i];
+            instBefore[i] = layer.instLoaded;
+            sampleBefore[i] = layer.sampleLoaded;
+            if (layer.instLoaded == -1) continue;  // no instrument
 
-            // Skip layers without an assigned instrument
-            if (layer.instLoaded == -1) continue;
-
-            // Seek exact record address in index file
-            FSIZE_t targetAddr = headerOffset + (layer.instLoaded * kFileNameSize);
-            if (f_lseek(&sd.file, targetAddr) == FR_OK) {
-                UINT bytesRead;
-                if (f_read(&sd.file, buffer, kFileNameSize, &bytesRead) == FR_OK) {
-                    buffer[kFileNameSize - 1] = 0;
-
-                    // Mark missing if indexed name does not match loaded name
-                    if (strncmp(layer.instLoadedData.nameLong, buffer, kFileNameSize) != 0) {
-                        instMissing[i] = true;
-                    }
-                } else {
-                    instMissing[i] = true;
-                }
-            } else {
+            const int16_t found = sd_findInLibrary(instLibrarySize, layer.instLoaded, layer.instLoadedData.nameLong);
+            if (found < 0) {
                 instMissing[i] = true;
-            }
-
-            // 3. INSTRUMENT STATE RECOVERY
-            // Reset instrument and dependent sample state when instrument is missing.
-            if (instMissing[i]) {
-                layerInst_setInstSelected(i, -1);
-                layerInst_setInstLoaded(i);
-                layerInst_setSampleSelected(i, -1);
-                layerInst_setSampleLoaded(i);
-                missingSampleCount++;
+            } else if (found != layer.instLoaded) {
+                layer.instLoaded = found;
+                snprintf(layer.instLoadedData.num, sizeof(layer.instLoadedData.num), "%04d", (found + 1) % 10000);
             }
         }
         f_close(&sd.file);
+
+        // 3. INSTRUMENT STATE RECOVERY
+        // Reset instrument and dependent sample state when instrument is missing.
+        for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
+            if (!instMissing[i]) continue;
+            layerInst_setInstSelected(i, -1);
+            layerInst_setInstLoaded(i);
+            layerInst_setSampleSelected(i, -1);
+            layerInst_setSampleLoaded(i);
+            missingSampleCount++;
+        }
     } else {
         // Master index missing: invalidate all currently loaded instruments.
         for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
+            instBefore[i] = layerLibrary[i].instLoaded;
+            sampleBefore[i] = layerLibrary[i].sampleLoaded;
             if (layerLibrary[i].instLoaded != -1) {
                 instMissing[i] = true;
                 missingSampleCount++;
@@ -7628,22 +7731,14 @@ SdResult Controller::sd_checkSamplesInUse() {
         strcat(pathBuffer, ".ins");
 
         if (f_open(&sd.file, pathBuffer, FA_READ) == FR_OK) {
-            const uint32_t headerOffset = 25;
-            FSIZE_t targetAddr = headerOffset + (layer.sampleLoaded * kFileNameSize);
-            if (f_lseek(&sd.file, targetAddr) == FR_OK) {
-                UINT bytesRead;
-                if (f_read(&sd.file, buffer, kFileNameSize, &bytesRead) == FR_OK) {
-                    buffer[kFileNameSize - 1] = 0;
-                    if (strncmp(layer.sampleLoadedData.nameLong, buffer, kFileNameSize) != 0) {
-                        sampleMissing[i] = true;
-                    }
-                } else {
-                    sampleMissing[i] = true;
-                }
-            } else {
-                sampleMissing[i] = true;
-            }
+            const int16_t found = sd_findInLibrary(sampleLibrarySize[layer.instLoaded], layer.sampleLoaded, layer.sampleLoadedData.nameLong);
             f_close(&sd.file);
+            if (found < 0) {
+                sampleMissing[i] = true;
+            } else if (found != layer.sampleLoaded) {
+                layer.sampleLoaded = found;
+                snprintf(layer.sampleLoadedData.num, sizeof(layer.sampleLoadedData.num), "%04d", (found + 1) % 10000);
+            }
         } else {
             sampleMissing[i] = true;
         }
@@ -7651,10 +7746,35 @@ SdResult Controller::sd_checkSamplesInUse() {
         // 5. SAMPLE STATE RECOVERY
         // Reset sample state when the referenced sample is missing.
         if (sampleMissing[i]) {
+            layer.instSelected = layer.instLoaded;  // setSampleLoaded only acts when both are the same instrument
+            layer.instSelectedData = layer.instLoadedData;
             layerInst_setSampleSelected(i, -1);
             layerInst_setSampleLoaded(i);
             missingSampleCount++;
         }
+    }
+
+    // 5b. SELECTIONS AND CLIPBOARD
+    // A selection that was not loaded yet and the INST clipboard hold indexes of the old lists: the selection goes back to
+    // the loaded sample, the clipboard follows a layer that still has its sample, else it is emptied (it would paste
+    // another sample).
+    int16_t source = -1;
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
+        Layer& layer = layerLibrary[i];
+        layer.instSelected = layer.instLoaded;
+        layer.sampleSelected = layer.sampleLoaded;
+        layer.instSelectedData = layer.instLoadedData;
+        layer.sampleSelectedData = layer.sampleLoadedData;
+        layer.wavSelectedData = layer.wavLoadedData;
+        layer.sampleSelectedReadError = false;
+        layer.sampleSelectedTypeError = false;
+        if ((source < 0) && !instMissing[i] && !sampleMissing[i] && (instBefore[i] == layerInstCopy.inst) && (sampleBefore[i] == layerInstCopy.sample)) source = i;
+    }
+    if (source >= 0) {
+        layerInstCopy.inst = layerLibrary[source].instLoaded;
+        layerInstCopy.sample = layerLibrary[source].sampleLoaded;
+    } else if (layerInstCopy.inst != -1) {
+        layerInstCopy.copyActive = false;
     }
 
     // 6. POST-VALIDATION ALERT
@@ -8788,105 +8908,40 @@ void Controller::lcd_drawSongBankShift() {
 /* Lcd Menu Functions --------------------------------------------------------*/
 
 void Controller::lcd_drawMenuIcon(Menu menu_) {
-    /// @brief Draws left/right menu icon indicators based on active menu type.
+    /// @brief Draws the menu icon left of the top tabs: one ready 25 x 20 pixel map (MenuIcon.h, x 61-85, y 50-69) in
+    /// a single drawRGB16Image call, its black background clearing the area. GLOBAL: 3 x 3 squares; the other menus a
+    /// capital and a small letter ("Re"), as Synthgirl MW (user 2026-12-19).
 
-    // 1. COMMON STYLE SETUP
-    // Configure common icon text style and spacing.
-    lcd.setForeColor(WHITE);
-    lcd.setBackColor(BLACK);
-    lcd.setFont(FONT_10x14);
-    lcd.setAlignment(CENTER);
-    lcd.setSpacing(4);
-
-    // 2. LEFT ICON DRAW
-    // Draw left icon as grid for global menu or two-letter code otherwise.
-    // The whole icon area is cleared for every menu: the GLOBAL grid (x 65-79, y 51-65) reaches 3 px left of and 1 px
-    // above the letter box, which alone would leave those parts on the screen after GLOBAL (2026-11-30).
-    lcd.clearRect(kMenuIconLeftX - 14, kMenuIconLeftY - 2, 25, 20);
-    if (menu_ == GLOBAL_MENU) {
-        // 3 x 3 squares of 3 px with 3 px gaps (15 x 15 px; 2026-11-30, user decision, both products), centred on the
-        // letter of the other menus: that one is drawn CENTER at kMenuIconLeftX with spacing 4, so its 10 x 14 cell is
-        // x 68-77, y 52-66 exclusive (centre 72.5 / 58.5). An odd size cannot sit on a half pixel: x 65-79, y 51-65, the
-        // bottom row on the letters' bottom row.
-        for (uint8_t k = 0; k < 9; k++) {
-            lcd.fillRect(kMenuIconLeftX - 10 + (k % 3 * 6), kMenuIconLeftY - 1 + (k / 3 * 6), 3, 3);
-        }
-    } else {
-        const char* iconStr = "";
-        switch (menu_) {
-            case FILE_MENU:
-                iconStr = "FI";
-                break;
-
-            case FILTER_0_MENU:
-
-            case FILTER_1_MENU:
-                iconStr = "FL";
-                break;
-
-            case RHYTHM_MENU:
-                iconStr = "RH";
-                break;
-
-            case REVERB_MENU:
-                iconStr = "RE";
-                break;
-
-            case EQ_MENU:
-                iconStr = "PE";
-                break;
-
-            case EFFECT_0_MENU:
-
-            case EFFECT_1_MENU:
-                iconStr = "EF";
-                break;
-
-            case IO_MENU:
-                iconStr = "SY";
-                break;
-
-            case LAYER_SONG_MENU:
-                iconStr = "SO";
-                break;
-
-            case LAYER_INST_0_MENU:
-
-            case LAYER_INST_1_MENU:
-
-            case LAYER_INST_2_MENU:
-                iconStr = "IN";
-                break;
-
-            case DRUMKIT_MENU:
-                iconStr = "DR";
-                break;
-
-            case MIXER_MENU:
-                iconStr = "MX";
-                break;
-
-            case METRO_MENU:
-                iconStr = "ME";
-                break;
-
-            case LFO_MENU:
-                iconStr = "LF";
-                break;
-
-            default:
-                iconStr = "  ";
-                break;
-        }
-
-        if (iconStr[0] != '\0') {
-            lcd.drawText(iconStr, 1, kMenuIconLeftX, kMenuIconLeftY);
-        }
+    static const RGB16Color kMenuIconPalette[2] = {BLACK, WHITE};
+    uint8_t id = MENU_ICON_COUNT;
+    switch (menu_) {
+        case GLOBAL_MENU: id = MENU_ICON_GLOBAL; break;
+        case FILE_MENU: id = MENU_ICON_FILE; break;
+        case DRUMKIT_MENU: id = MENU_ICON_DRUMKIT; break;
+        case MIXER_MENU: id = MENU_ICON_MIXER; break;
+        case RHYTHM_MENU: id = MENU_ICON_RHYTHM; break;
+        case METRO_MENU: id = MENU_ICON_METRO; break;
+        case IO_MENU: id = MENU_ICON_SYNC; break;
+        case LFO_MENU: id = MENU_ICON_LFO; break;
+        case LAYER_INST_0_MENU:
+        case LAYER_INST_1_MENU:
+        case LAYER_INST_2_MENU: id = MENU_ICON_INST; break;
+        case LAYER_SONG_MENU: id = MENU_ICON_SONG; break;
+        case FILTER_0_MENU:
+        case FILTER_1_MENU: id = MENU_ICON_FILTER; break;
+        case EQ_MENU: id = MENU_ICON_EQ; break;
+        case EFFECT_0_MENU:
+        case EFFECT_1_MENU: id = MENU_ICON_EFFECT; break;
+        case REVERB_MENU: id = MENU_ICON_REVERB; break;
+        default: break;
     }
 
-    // 3. RIGHT SIDE
-    // The old four-block icon area is the CPU / MEM status box now (lcd_drawStatusBox).
-    lcd.setSpacing(2);
+    lcd.setBackColor(BLACK);
+    if (id < MENU_ICON_COUNT) {
+        lcd.drawRGB16Image(kMenuIconPalette, kMenuIconData[id], 2, kMenuIconLeftX - 14, kMenuIconLeftY - 2, kMenuIconWidth, kMenuIconHeight);
+    } else {
+        lcd.clearRect(kMenuIconLeftX - 14, kMenuIconLeftY - 2, kMenuIconWidth, kMenuIconHeight);
+    }
 }
 
 void Controller::lcd_drawEncoderBox(uint8_t encoderNum_) {
@@ -9000,33 +9055,6 @@ void Controller::lcd_clearMenuTab(uint8_t menuTab_) {
     // Clear menu tab rectangle with background color.
     lcd.setBackColor(BLACK);
     lcd.clearRect(kMenuHeaderX[menuTab_], kMenuHeaderY[menuTab_], 150, 50);
-}
-
-void Controller::lcd_clearHeader(uint8_t menuTab_) {
-    /// @brief Clears menu header box area.
-
-    // 1. HEADER CLEAR
-    // Clear header rectangle using background color.
-    lcd.setBackColor(BLACK);
-    lcd.clearRect(kMenuHeaderX[menuTab_], kMenuHeaderY[menuTab_], kMenuHeaderWidth, kMenuHeaderHeight);
-}
-
-void Controller::lcd_clearData(uint8_t menuTab_) {
-    /// @brief Clears menu data box area.
-
-    // 1. DATA CLEAR
-    // Clear data rectangle using background color.
-    lcd.setBackColor(BLACK);
-    lcd.clearRect(kMenuDataX[menuTab_], kMenuDataY[menuTab_], kMenuDataWidth, kMenuDataHeight);
-}
-
-void Controller::lcd_clearEncoderBox(uint8_t encoderNum_) {
-    /// @brief Clears encoder indicator box area.
-
-    // 1. ENCODER BOX CLEAR
-    // Clear encoder box rectangle using background color.
-    lcd.setBackColor(BLACK);
-    lcd.clearRect(kMenuEncoderBoxX[encoderNum_], kMenuEncoderBoxY[encoderNum_], kMenuEncoderBoxWidth, kMenuEncoderBoxHeight);
 }
 
 void Controller::lcd_clearFileBox(uint8_t menuTab_) {
@@ -9173,8 +9201,10 @@ void Controller::lcd_transitionMenu() {
         case FILE_MENU:
 
         case DRUMKIT_MENU:
-            for (uint8_t i = 4; i <= kMaxMenu8Tab; i++) {
-                lcd_clearMenuTab(i);
+            if (!slotMapShown) {
+                for (uint8_t i = 4; i <= kMaxMenu8Tab; i++) {
+                    lcd_clearMenuTab(i);
+                }
             }
             break;
 
@@ -9258,6 +9288,7 @@ void Controller::lcd_transitionSelect() {
     // Draw the arrow on the selected tab only when that tab has no value bar.
     if ((menuTab >= 0) && (menuTab <= kMaxMenu8Tab) && menu_showsSelectArrow(menu)) {
         if (!lcd_hasMenuBar(menuTab)) {
+            tabStrip.clearBar(menuTab);
             lcd_drawSelectIcon(menuTab, true);
         }
     }
@@ -9503,22 +9534,24 @@ bool Controller::panel_buildView(panel::View& v_) {
     panel::clearView(v_);
     switch (panelType) {
         case PANEL_FILTER: {
+            // input / output (IoGraph): a SAW through the filter over its frequency response
             const Filter& f = filter[(panelIndex == 1) ? 1 : 0];
-            v_.kind = panel::KIND_FILTER;
+            v_.kind = panel::KIND_FILTER_IO;
             snprintf(v_.title, sizeof(v_.title), "FILTER %d", panelIndex + 1);
             trimCopy(v_.name1, sizeof(v_.name1), kFilterTypeDataLibrary[f.type].nameLongR);
-            v_.filter.active = f.active;
-            v_.filter.type = f.type;
-            v_.filter.slope = f.slope;
-            v_.filter.fc = (float)kFilterFrequencyDataLibrary[f.frequency].data;
-            v_.filter.q = kFilterResonanceDataLibrary[f.resonance].data;
-            v_.filter.mix = (float)f.mix * 0.01f;
-            v_.filter.env = (float)f.env * 0.01f;
+            panel::FilterIoView& fv = panel::filterIoView(v_);
+            fv.active = f.active;
+            fv.type = f.type;
+            fv.slope = f.slope;
+            fv.fc = (float)kFilterFrequencyDataLibrary[f.frequency].data;
+            fv.q = kFilterResonanceDataLibrary[f.resonance].data;
+            fv.mix = (float)f.mix * 0.01f;
+            fv.drive = (float)f.drive * 0.01f;
             return true;
         }
 
         case PANEL_EQ: {
-            v_.kind = panel::KIND_EQ;
+            v_.kind = panel::KIND_EQ_IO;  // input / output spectrum (IoGraph)
             snprintf(v_.title, sizeof(v_.title), "PARAM EQ");
             v_.eq.active = eq.active;
             const uint8_t freq[6] = {eq.freqLowShelf, eq.freqHighShelf, eq.freqPeak[0], eq.freqPeak[1], eq.freqPeak[2], eq.freqPeak[3]};
@@ -9533,30 +9566,34 @@ bool Controller::panel_buildView(panel::View& v_) {
         }
 
         case PANEL_MIXER: {
-            v_.kind = panel::KIND_MIXER;
+            v_.kind = panel::KIND_MIXER_IO;  // three notes in, the MIXER output in L / R lanes (IoGraph)
             snprintf(v_.title, sizeof(v_.title), "MIXER");
-            float g = (float)mixer.masterVolume * 0.01f;
-            v_.mixer.masterDb = (mixer.masterVolume > 0) ? 20.0f * log10f(g * g * g) : -99.0f;
-            v_.mixer.ceilDb = (float)mixer.limiter - 10.0f;
-            v_.mixer.hpDb = (float)mixer.hpVolume - 20.0f;
-            v_.mixer.loDb = (float)mixer.loVolume - 20.0f;
+            panel::MixerIoView& m = panel::mixerIoView(v_);
+            const float g = (float)mixer.masterVolume * 0.01f;
+            m.mute = mixer.masterMute ? 1 : 0;
+            m.pan = (int8_t)((int16_t)mixer.pan - (int16_t)kInitialMixerPan);
+            m.masterDb = (mixer.masterVolume > 0) ? 20.0f * log10f(g * g * g) : -99.0f;
+            m.ceilDb = (float)mixer.limiter - 10.0f;
+            // DSP gain is powMultiplier (x^3), as MASTER
             const MixerPanData& pan = kMixerPanDataLibrary[mixer.pan];
-            // DSP gain is powMultiplier (x^3): 60 log10, as MASTER
-            v_.mixer.panLDb = (pan.left >= 100) ? 0.0f : ((pan.left > 0) ? 60.0f * log10f((float)pan.left * 0.01f) : -99.0f);
-            v_.mixer.panRDb = (pan.right >= 100) ? 0.0f : ((pan.right > 0) ? 60.0f * log10f((float)pan.right * 0.01f) : -99.0f);
+            const float pl = (float)pan.left * 0.01f, pr = (float)pan.right * 0.01f;
+            m.gainL = pl * pl * pl;
+            m.gainR = pr * pr * pr;
             return true;
         }
 
         case PANEL_REVERB: {
-            v_.kind = panel::KIND_REVERB;
+            v_.kind = panel::KIND_REVERB_IO;  // a click and its stereo tail (IoGraph)
             snprintf(v_.title, sizeof(v_.title), "REVERB");
-            v_.reverb.active = reverb.active;
-            v_.reverb.size = (float)reverb.size * 0.01f;
-            v_.reverb.decay = (float)reverb.decay * 0.01f;
-            v_.reverb.damping = (float)reverb.damping * 0.01f;
-            v_.reverb.predelayMs = kReverbPreDelayDataLibrary[reverb.preDelay].data * 1000.0f;
-            v_.reverb.mix = (float)reverb.mix * 0.01f;
-            v_.reverb.lowCutHz = (reverb.lowCut == 0) ? 0.0f : kFilterFrequencyDataLibrary[reverb.lowCut].data;
+            panel::ReverbIoView& r = panel::reverbIoView(v_);
+            r.active = reverb.active;
+            r.size = (float)reverb.size * 0.01f;
+            r.decay = (float)reverb.decay * 0.01f;
+            r.damping = (float)reverb.damping * 0.01f;
+            r.predelayMs = kReverbPreDelayDataLibrary[reverb.preDelay].data * 1000.0f;
+            r.mix = (float)reverb.mix * 0.01f;
+            r.surround = (float)reverb.surround / (float)kMaxReverbSurround;
+            r.lowCutHz = (reverb.lowCut == 0) ? 0.0f : (float)kFilterFrequencyDataLibrary[reverb.lowCut].data;
             return true;
         }
 
@@ -9700,7 +9737,8 @@ bool Controller::panel_buildView(panel::View& v_) {
         case PANEL_EFFECT: {
             const Effect& e = effect[(panelIndex == 1) ? 1 : 0];
             const SubEffect& p = e.subEffect[e.type];
-            v_.kind = panel::KIND_EFFECT;
+            // DELAY .. PHASER as input / output (IoGraph); COMPRESSOR .. BITCRUSHER keep the shared panel (they show the sound)
+            v_.kind = (e.type <= EF_PHASER) ? panel::KIND_EFFECT_IO : panel::KIND_EFFECT;
             snprintf(v_.title, sizeof(v_.title), "EFFECT %d", panelIndex + 1);
             trimCopy(v_.name1, sizeof(v_.name1), kEffectTypeDataLibrary[e.type].nameLongR);
             v_.effect.active = e.active;
@@ -10017,7 +10055,10 @@ void Controller::lcd_flowBoxGeometry(uint8_t id_, uint16_t& x_, uint16_t& y_, ui
         case FLOW_REVERB:
             x_ = kFlowFxX;
             h_ = kFlowFxH;
-            y_ = (uint16_t)(kFlowMidY - ((3 * kFlowFxH + 2 * kFlowFxGap) / 2) + ((id_ - FLOW_FX_1) * (kFlowFxH + kFlowFxGap)));
+            {
+                const uint8_t row = (id_ == FLOW_REVERB) ? 0 : (uint8_t)(id_ - FLOW_FX_1 + 1);  // REVERB on top, EFF 1, EFF 2 (user 2026-12-19)
+                y_ = (uint16_t)(kFlowMidY - ((3 * kFlowFxH + 2 * kFlowFxGap) / 2) + (row * (kFlowFxH + kFlowFxGap)));
+            }
             break;
         case FLOW_EQ:
             x_ = kFlowEqX;
@@ -10144,16 +10185,6 @@ bool Controller::lcd_flowState(uint8_t id_, char label_[11], bool& bipolar_) {
     }
 }
 
-bool Controller::lcd_flowSelected(uint8_t id_) {
-    /// @brief Whether a flow box has something selected (its graph is drawn); otherwise a dotted GRAY line. FILTER and
-    /// EFFECT always have a type here; REVERB and EQ only while on (as Synthgirl).
-    switch (id_) {
-        case FLOW_REVERB: return reverb.active;
-        case FLOW_EQ: return eq.active;
-        default: return true;
-    }
-}
-
 uint32_t Controller::lcd_flowKey(uint8_t id_) {
     /// @brief Change key of a flow box: its label, on / off and every setting its graph is drawn from (2026-11-27: the
     /// graph sampled at 9 points missed RESONANCE, small FREQUENCY steps and EQ band moves, so a change from GLOBAL
@@ -10218,7 +10249,8 @@ void Controller::lcd_drawFlowBox(uint8_t id_, bool full_) {
     if (full_) lcd.clearRect(x + 1, y + 1, w - 2, h - 2);
     lcd.setForeColor(on ? WHITE : kFlowOffColor);  // every draw: an on / off change recolours the frame
     lcd.drawRect(x, y, w, h);
-    if (!on) strcpy(label, "OFF");  // as Synthgirl: an off unit shows OFF in place of its value
+    // an off unit shows OFF in place of its value; EFF 1 / 2 keep their type name, the faded box tells off (user 2026-12-19)
+    if (!on && (id_ != FLOW_FX_1) && (id_ != FLOW_FX_2)) strcpy(label, "OFF");
     char text[kFlowLabelLen + 1];
     memset(text, ' ', kFlowLabelLen);
     text[kFlowLabelLen] = '\0';
@@ -10325,7 +10357,7 @@ void Controller::lcd_drawFlowLfoRow(uint8_t lfoNum_, bool full_) {
         if (l.invert) v = 1.0f - v;
         ys[k] = (int16_t)(gy + gh - (v * gh) + 0.5f);
     }
-    lcd_drawFlowColumns(ys, gx, gw + 1, gy, gh + 1, l.active ? (int16_t)(gy + gh) : -1, CYAN_DARK, l.active ? CYAN : kFlowOffColor);  // fill only while on
+    lcd_drawFlowColumns(ys, gx, gw + 1, gy, gh + 1, l.active ? (int16_t)(gy + gh) : -1, kPanelFill, l.active ? CYAN : kFlowOffColor);  // fill only while on
 }
 
 void Controller::lcd_drawFlow() {
@@ -10362,8 +10394,8 @@ void Controller::lcd_drawFlow() {
     for (uint8_t id = FLOW_FX_1; id <= FLOW_REVERB; id++) {
         lcd_flowBoxGeometry(id, x, y, w, h, gl);
         const uint16_t yb = y + h / 2;
-        if (id == FLOW_FX_1) yTop = yb;
-        yBot = yb;
+        if ((yTop == 0) || (yb < yTop)) yTop = yb;  // REVERB on top, EFF 2 at the bottom
+        if (yb > yBot) yBot = yb;
         lcd.drawHLine(kFlowBusInX, yb, kFlowFxX - kFlowBusInX);
         lcd.drawHLine(kFlowFxX + kFlowBoxW, yb, kFlowBusOutX - kFlowFxX - kFlowBoxW + 1);
     }
@@ -10561,44 +10593,11 @@ void Controller::lcd_setMenuHeaderState(RGB16Color color_) {
     lcd.setAlignment(LEFT);
 }
 
-void Controller::lcd_setMenuDataState(RGB16Color color_) {
-    /// @brief Sets LCD style for menu data value rendering.
-
-    // 1. STYLE APPLY
-    // Apply color, background, font, and alignment for data values.
-    lcd.setForeColor(color_);
-    lcd.setBackColor(BLACK);
-    lcd.setFont(FONT_07x09);
-    lcd.setAlignment(RIGHT);
-}
-
 void Controller::lcd_setMenuNumState(RGB16Color color_) {
     /// @brief Sets LCD style for compact numeric value rendering.
 
     // 1. STYLE APPLY
     // Apply color, background, font, and alignment for numeric values.
-    lcd.setForeColor(color_);
-    lcd.setBackColor(BLACK);
-    lcd.setFont(FONT_05x07);
-    lcd.setAlignment(RIGHT);
-}
-
-void Controller::lcd_setMenuTextState(RGB16Color color_) {
-    /// @brief Sets LCD style for compact text value rendering.
-
-    // 1. STYLE APPLY
-    // Apply color, background, font, and alignment for text values.
-    lcd.setForeColor(color_);
-    lcd.setBackColor(BLACK);
-    lcd.setFont(FONT_05x07);
-    lcd.setAlignment(RIGHT);
-}
-
-void Controller::lcd_setMenuSignState(RGB16Color color_) {
-    /// @brief Sets LCD style for unit-symbol/sign rendering.
-
-    // 1. STYLE APPLY
-    // Apply color, background, font, and alignment for signs.
     lcd.setForeColor(color_);
     lcd.setBackColor(BLACK);
     lcd.setFont(FONT_05x07);
@@ -10699,16 +10698,21 @@ void Controller::lcd_drawDrumkitMenu() {
 /* Lcd Slot Map Functions ----------------------------------------------------*/
 
 void Controller::lcd_openSlotMap() {
-    /// @brief FILE / DRUMKIT: tabs 5-8 become one zone (their three dividers go); every cell is drawn.
-    lcd.setBackColor(BLACK);
-    lcd.clearRect(kSlotMapAreaX, kSlotMapAreaY, kSlotMapAreaWidth, kSlotMapAreaHeight);
+    /// @brief FILE / DRUMKIT: tabs 5-8 become one zone (their three dividers go); every cell is drawn. Coming from the
+    /// other of the two menus the map is already on screen: only the cells that differ are drawn (no flicker).
     tabStrip.forgetBars(4, 7);
-    memset(slotMapDrawn, 0xFF, sizeof(slotMapDrawn));
+    if (!slotMapShown) {
+        lcd.setBackColor(BLACK);
+        lcd.clearRect(kSlotMapAreaX, kSlotMapAreaY, kSlotMapAreaWidth, kSlotMapAreaHeight);
+        memset(slotMapDrawn, 0xFF, sizeof(slotMapDrawn));
+        slotMapShown = true;
+    }
     lcd_refreshSlotMap();
 }
 
 void Controller::lcd_closeSlotMap() {
     /// @brief Leaving FILE / DRUMKIT for another menu: the zone is cleared and tabs 5-8 get their dividers back.
+    slotMapShown = false;
     lcd.setBackColor(BLACK);
     lcd.clearRect(kSlotMapAreaX, kSlotMapAreaY, kSlotMapAreaWidth, kSlotMapAreaHeight);
     lcd.setForeColor(GRAY_50);
@@ -11865,41 +11869,6 @@ void Controller::lcd_drawPlayLoopDim(bool redrawn_) {
     lcd.setForeColor(callerColor);
 }
 
-void Controller::lcd_redrawPlay() {
-    /// @brief Redraws playback bar using current interval and alternating color state.
-
-    // 1. PLAYHEAD POSITION UPDATE
-    // Convert current interval position into horizontal pixel position.
-    playX = playInterval / playXRatio;
-
-    // 2. BAR REDRAW
-    // Draw full playback bar with current active play color.
-    lcd.setForeColor(playColor);
-    lcd.drawHLine(kPlayX, kPlayY, kPlayWidth);
-
-    // 3. NEXT-FRAME COLOR FLIP
-    // Toggle color for alternating visual update behavior.
-    lcd_invertPlayColor();
-
-    // 4. LOOP: the part outside LOOP START / END stays dim
-    lcd_drawPlayLoopDim(true);
-}
-
-void Controller::lcd_cleanEndPlay() {
-    /// @brief Clears trailing segment of playback bar after stop/end state.
-
-    // 1. FOREGROUND SELECTION
-    // Select opposite color to erase trailing section cleanly.
-    (lcd.getForeColor() == kPlayColor0) ? lcd.setForeColor(kPlayColor1) : lcd.setForeColor(kPlayColor0);
-
-    // 2. TAIL CLEANUP
-    // Clear right-side tail from current playhead position to bar end.
-    lcd.drawHLine(kPlayX + playX + 1, kPlayY, kPlayWidth - playX);
-
-    // 3. LOOP: the part outside LOOP START / END stays dim
-    lcd_drawPlayLoopDim(true);
-}
-
 void Controller::lcd_invertPlayColor() {
     /// @brief Toggles playhead color between active playback colors.
 
@@ -12126,28 +12095,6 @@ void Controller::lcd_clearSong(uint8_t layerNum_, uint8_t bankNum_) {
         // Clear full lane rectangle in song area.
         lcd.setBackColor(BLACK);
         lcd.clearRect(kSongX, yStart, kSongWidth + 1, kSongHeight + 1);
-    }
-}
-
-void Controller::lcd_clearInterval(uint8_t layerNum_, uint8_t bankNum_, uint16_t startInterval_, uint16_t endInterval_) {
-    /// @brief Clears a specific interval segment in one layer lane.
-
-    // The center panel covers the grid; panel_close() redraws everything.
-    if (panelType != PANEL_NONE) return;
-
-    // 1. ACTIVE BANK GUARD
-    // Clear only when request belongs to active bank.
-    if (bankNum_ == activeSongBank) {
-        // 2. INTERVAL COORDINATES
-        // Convert interval boundaries into pixel coordinates.
-        uint16_t xStart = kSongX + (startInterval_ * kSongWidth / songInterval);
-        uint16_t xEnd = kSongX + (endInterval_ * kSongWidth / songInterval);
-        uint16_t yStart = kImageLayerY[layerNum_] + kSongOffsetY;
-
-        // 3. SEGMENT CLEAR
-        // Clear requested sub-region in lane.
-        lcd.setBackColor(BLACK);
-        lcd.clearRect(xStart, yStart, xEnd - xStart, kSongHeight + 1);
     }
 }
 
@@ -13502,11 +13449,12 @@ void Controller::mixer_setHpMute(bool mute_) {
         mixer.hpMute = mute_;
 
         // 3. DAC GATE CONTROL
-        // Apply mute immediately; unmute only when non-zero headphone volume exists.
+        // Volume index 0 is -20 dB, not off: always unmute (it stayed muted in the codec at -20, also after turning up).
         if (mute_) {
             dac.muteHeadphone();
-        } else if (mixer.hpVolume)
+        } else {
             dac.unmuteHeadphone();
+        }
 
         // 4. UI & GLOBAL REFRESH
         // Refresh Mixer tab data (if visible) and global summary field.
@@ -13531,11 +13479,12 @@ void Controller::mixer_setLoMute(bool mute_) {
         mixer.loMute = mute_;
 
         // 3. DAC GATE CONTROL
-        // Apply mute immediately; unmute only when non-zero line-out volume exists.
+        // Volume index 0 is the lowest level, not off: always unmute (see mixer_setHpMute).
         if (mute_) {
             dac.muteLineout();
-        } else if (mixer.loVolume)
+        } else {
             dac.unmuteLineout();
+        }
 
         // 4. UI & GLOBAL REFRESH
         // Refresh Mixer tab data (if visible) and global summary field.
@@ -18519,22 +18468,6 @@ uint16_t Controller::layerRecordInterval(uint8_t layerNum_, uint16_t songPos_) c
     return unswingInterval(layerNum_, layerDataPos(layerNum_, songPos_));
 }
 
-uint8_t Controller::layerSong_loopSteps(uint8_t layerNum_) const {
-    return (uint8_t)(layerLoopTicks(layerNum_) / measureInterval);
-}
-
-void Controller::layerSong_loopChanged(uint8_t layerNum_, bool redraw_) {
-    // Play pointer in the new layer position (interruptPlay finds jumps itself; this covers a layer that just
-    // stopped being looped), then the song row when SONG LOOP changed: beats beyond the loop GRAY_50, the loop
-    // mark. SHIFT does not change the row (the beats are shown where they are stored): no redraw.
-    const uint32_t primask = __get_PRIMASK();
-    __disable_irq();
-    layerSong_calculatePlayBeatNum(layerNum_, activeSongBank, playInterval);
-    layerPrevDataPos[layerNum_] = layerDataPos(layerNum_, playInterval);
-    __set_PRIMASK(primask);
-    if (redraw_) lcd_drawSong(layerNum_, activeSongBank);
-}
-
 void Controller::layerSong_clampLoop(uint8_t layerNum_) {
     // SONG LOOP at or above the song length means "the whole song" (0), so it follows later MEASURE / BAR changes;
     // SHIFT stays inside -(LOOP - 1 unit) .. +(LOOP - 1 unit).
@@ -18545,44 +18478,8 @@ void Controller::layerSong_clampLoop(uint8_t layerNum_) {
     if (layer.songShift < -maxShift) layer.songShift = (int16_t)-maxShift;
 }
 
-void Controller::layerSong_setLoop(uint8_t layerNum_, int16_t steps_) {
-    if (layerNum_ >= kLayerLibrarySize) return;
-    const int16_t total = (int16_t)(songInterval / measureInterval);
-    if (steps_ < 1) steps_ = 1;
-    if (steps_ > total) steps_ = total;
-    Layer& layer = layerLibrary[layerNum_];
-    const uint8_t stored = (steps_ >= total) ? 0 : (uint8_t)steps_;
-    if (stored == layer.songLoop) return;
-    layer.songLoop = stored;
-    layerSong_clampLoop(layerNum_);
-    layerSong_loopChanged(layerNum_, true);
-}
-
-void Controller::layerSong_stepLoop(uint8_t layerNum_, int8_t dir_) {
-    if (layerNum_ >= kLayerLibrarySize) return;
-    layerSong_setLoop(layerNum_, (int16_t)layerSong_loopSteps(layerNum_) + dir_);
-}
-
 /* SONG SWING (per layer): removed 2026-11-27 (user decision); every layer follows RHYTHM SWING, Layer::swing stays 0
    (swingOffsetLayer[] keeps the per-layer path, all equal now; file layer byte 71 is written and read as 0). */
-
-void Controller::layerSong_stepShift(uint8_t layerNum_, int8_t dir_) {
-    // ADD + encoder: the RHYTHM quantize unit, at most one step, in both GRID settings
-    if (layerNum_ >= kLayerLibrarySize) return;
-    Layer& layer = layerLibrary[layerNum_];
-    // Nothing to shift on an empty layer (active SONG BANK); there ADD keeps its long-press beat generation
-    if (layer.bankLibrary[activeSongBank].lastActiveBeatNum == -1) return;
-    uint16_t unitTicks = (uint16_t)kQuantizeInterval[rhythm.quantize];
-    if (unitTicks > kMeasureInterval) unitTicks = kMeasureInterval;
-    const int16_t unit = (int16_t)(unitTicks / kSongShiftUnit);
-    const int32_t maxShift = (int32_t)layerLoopTicks(layerNum_) / kSongShiftUnit - 1;
-    int32_t v = (int32_t)layer.songShift + dir_ * unit;
-    if (v > maxShift) v = maxShift;
-    if (v < -maxShift) v = -maxShift;
-    if (v == layer.songShift) return;
-    layer.songShift = (int16_t)v;
-    layerSong_loopChanged(layerNum_, false);
-}
 
 void Controller::lcd_drawLoopMark(uint8_t layerNum_) {
     // End of the layer's own loop: a dotted CYAN line (1 dot, 2 gaps) from 3 px above to 2 px below the song row. Beats are solid
@@ -18708,7 +18605,7 @@ void Controller::layerSong_beatJump(bool right_) {
 void Controller::layerSong_addAtCursor() {
     SeqHold seqHold;  // the sequencer interrupt reads these beats: held off while they change (2026-11-27)
     /// @brief SONG ADD: a beat (OFF, LEVEL 100 %) at the start of an empty cursor cell, selected. The beat before
-    /// it gets shorter but keeps its fill (layerSong_setBeat would reset it).
+    /// it gets shorter but keeps its fill.
 
     if ((selectedLayerNum < 0) || (songInterval == 0)) return;
     const uint8_t layerNum = (uint8_t)selectedLayerNum;
@@ -18763,7 +18660,7 @@ Controller::SongPrevFill Controller::layerSong_prevFill(uint8_t layerNum_, uint1
 }
 
 void Controller::layerSong_restorePrevFill(uint8_t layerNum_, const SongPrevFill& pf_) {
-    /// @brief Puts the saved fill back on that beat, laid over its new length (layerSong_setBeat / delete reset it).
+    /// @brief Puts the saved fill back on that beat, laid over its new length (deleting a beat resets it).
 
     if ((pf_.start < 0) || fillIsOff(pf_.type)) return;
     Bank& bank = layerLibrary[layerNum_].bankLibrary[activeSongBank];
@@ -19126,38 +19023,6 @@ void Controller::layerSong_reset(uint8_t layerNum_, uint8_t bankNum_) {
     layerSong_resetAllBeats(layerNum_, bankNum_);
 }
 
-void Controller::layerSong_menuRight() {
-    /// @brief Advances Layer Song tab focus to the right with wrap-around/skip logic.
-
-    // 1. TAB STATE UPDATE
-    // Save previous tab and advance with hidden-tab skip.
-    preMenuTab = menuTab;
-    if (menuTab < 5)
-        (menuTab == 1) ? menuTab = 4 : menuTab += 1;
-    else
-        menuTab = kMinMenu8Tab;
-
-    // 2. UI TRANSITION
-    // Trigger selection transition animation.
-    lcd_transitionSelect();
-}
-
-void Controller::layerSong_menuLeft() {
-    /// @brief Moves Layer Song tab focus to the left with wrap-around/skip logic.
-
-    // 1. TAB STATE UPDATE
-    // Save previous tab and decrement with hidden-tab skip.
-    preMenuTab = menuTab;
-    if (menuTab > kMinMenu8Tab)
-        (menuTab == 4) ? menuTab = 1 : menuTab -= 1;
-    else
-        menuTab = 5;
-
-    // 2. UI TRANSITION
-    // Trigger selection transition animation.
-    lcd_transitionSelect();
-}
-
 void Controller::layerSong_menuUp(uint8_t tab_) {
     if (selectedBeatNum < 0) return;  // STEP cursor on an empty step
     if ((selectedLayerNum < 0) || (selectedBeatNum > layerLibrary[selectedLayerNum].bankLibrary[activeSongBank].lastActiveBeatNum)) return;  // stale selection
@@ -19379,8 +19244,10 @@ void Controller::layerSong_setBeat(uint8_t layerNum_, uint8_t bankTab_, uint16_t
 
                 // Adjust previous beat duration and redraw if needed.
                 if (beatNum > 0) {
-                    bank.beatLibrary[beatNum - 1].setEndInterval(startInterval);
-                    bank.setBeatFill(beatNum - 1, 0, 0, 0, 0);
+                    // Its fill is laid over the new length (it was deleted: a recorded hit erased the fill before it, 2026-12-22).
+                    Beat& prevBeat = bank.beatLibrary[beatNum - 1];
+                    prevBeat.setEndInterval(startInterval);
+                    bank.setBeatFill(beatNum - 1, prevBeat.getFillType(), prevBeat.getFillPattern(), prevBeat.getFillTime(), prevBeat.getFillLevel());
                     // Keep previous beat highlight only if it was selected in active menu (drawn below, after the unlock).
                     drawPrevBeat = (int16_t)(beatNum - 1);
                     drawPrevSel = (menu == LAYER_SONG_MENU) && (selectedLayerNum == layerNum_) && (beatNum - 1 == selectedBeatNum);
@@ -19415,9 +19282,12 @@ void Controller::layerSong_setBeat(uint8_t layerNum_, uint8_t bankTab_, uint16_t
                 // protect it. interruptPlay skips this beat once instead (no double hit / flam).
                 recordSkipWrap |= (uint16_t)(1U << layerNum_);
             } else if (playActive) {
-                int16_t playBeatNum = bank.playBeatNum;
-                if (playBeatNum == beatNum) {
-                    (playBeatNum < bank.lastActiveBeatNum) ? bank.playBeatNum += 1 : bank.playBeatNum = 0;
+                // The pointer may also stand inside the kept fill of the beat before (micro step > 0), when the hit was rounded
+                // up to a grid position still ahead: the rest of that fill is skipped once with the new beat (no double hit).
+                const int16_t playBeatNum = bank.playBeatNum;
+                const bool inPrevFill = quantize_ && (beatNum > 0) && (playBeatNum == (beatNum - 1)) && (bank.playBeatMicroNum > 0);
+                if ((playBeatNum == beatNum) || inPrevFill) {
+                    (beatNum < bank.lastActiveBeatNum) ? bank.playBeatNum = (int16_t)(beatNum + 1) : bank.playBeatNum = 0;
                     Beat& nextBeat = bank.beatLibrary[bank.playBeatNum];
                     bank.playBeatMicroNum = fillIsOff(nextBeat.getFillType()) ? -1 : 0;
                 }
@@ -19844,7 +19714,9 @@ void Controller::layerSong_arrangeActiveBeats(uint8_t layerNum_, uint8_t bankTab
 
         // 4. SORT PHASE
         // Sort active beats by start interval and rebuild end intervals.
-        if ((sort_) && (bank.lastActiveBeatNum > 0)) {
+        // (also with one beat left: its end is the song end. It was skipped, so beats merged down to one kept a stale
+        // end, lost the fill below and played a short note on a melodic layer; 2026-12-22)
+        if ((sort_) && (bank.lastActiveBeatNum != -1)) {
             // Sort beats.
             uint8_t min;
             Beat temp;
@@ -19868,8 +19740,8 @@ void Controller::layerSong_arrangeActiveBeats(uint8_t layerNum_, uint8_t bankTab
             }
             bank.beatLibrary[bank.lastActiveBeatNum].setEndInterval(songInterval);
 
-            // Update fill parameters.
-            for (uint8_t l = 0; l < bank.lastActiveBeatNum; l++) {
+            // Update fill parameters (the last beat too: its end may have moved to the song end).
+            for (uint8_t l = 0; l <= bank.lastActiveBeatNum; l++) {
                 uint8_t fillType = bank.beatLibrary[l].getFillType();
                 uint8_t fillPattern = bank.beatLibrary[l].getFillPattern();
                 uint8_t fillTime = bank.beatLibrary[l].getFillTime();
@@ -22605,7 +22477,7 @@ static const uint8_t kRhythmLayout[8] = {RH_TEMPO, RH_MEASURE, RH_BAR, RH_QUANTI
 
 static const ui::ParamDef kRhythmParamDef[RH_COUNT] = {
     {kHeaderTempo, "BPM", kMinTempo, kMaxTempo, -1, 0},                                 // bar: whole BPM, text: rhythm_tempoShown10()
-    {kHeaderMeasure, "   ", kMinMeasure, kMaxMeasure, -1, ui::PARAM_ALT},                 // LOCK left on the sign row
+    {kHeaderMeasure, "   ", kMinMeasure, kMaxMeasure, -1, ui::PARAM_ALT | ui::PARAM_BAR},                 // LOCK left on the sign row
     {kHeaderBar, "   ", kMinBar, kMaxBar, -1, ui::PARAM_ALT},
     {kHeaderQuantize, "   ", kMinQuantize, kMaxQuantize, -1, ui::PARAM_ALT},
     {"SWING     ", "  %", kMinSwing, kMaxSwing, -1, 0},
@@ -23404,8 +23276,8 @@ static const uint8_t kLfoLayout[8] = {LF_ACTIVE, LF_TYPE, LF_RATE, LF_PHASE, LF_
 static const ui::ParamDef kLfoParamDef[LF_COUNT] = {
     {kHeaderActive, "   ", 0, 1, -1, ui::PARAM_WRAP},
     {kHeaderType, "   ", kMinLfoType, kMaxLfoType, -1, ui::PARAM_WRAP},
-    {kHeaderRate, "BAR", kMinLfoRate, kMaxLfoRate, -1, 0},
-    {kHeaderPhase, "DEG", kMinLfoPhase, kMaxLfoPhase, -1, 0},
+    {kHeaderRate, "BAR", kMinLfoRate, kMaxLfoRate, -1, ui::PARAM_BAR},
+    {kHeaderPhase, "DEG", kMinLfoPhase, kMaxLfoPhase, -1, ui::PARAM_BAR},
     {kHeaderShape, "  %", kMinLfoShape, kMaxLfoShape, -1, 0},
     {kHeaderJitter, "  %", kMinLfoJitter, kMaxLfoJitter, -1, 0},
     {kHeaderInvert, "   ", 0, 1, -1, ui::PARAM_WRAP},
@@ -23694,11 +23566,6 @@ const char* SongMenu::header(uint8_t id) const {
         case SG_D: return m ? "A-CHORD   " : "F-CURVE   ";  // fill: ADD = F-TIME
         default: return kHeaderBlank;
     }
-}
-
-bool SongMenu::offBeat() const {
-    const Beat* b = beat();
-    return !melodic() && (b != nullptr) && fillIsOff(b->getFillType());
 }
 
 bool SongMenu::levelTab(uint8_t id) const { return (id == SG_VALUE) && (beat() != nullptr); }  // fill and melodic layers

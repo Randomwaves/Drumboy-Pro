@@ -25,7 +25,7 @@
 ////////////////////////////////////////////////////////////////////////////////
 
 const uint8_t kVersionMajor                         = 0x01;
-const uint8_t kVersionMinor                         = 10;     // "V1.10"
+const uint8_t kVersionMinor                         = 11;     // "V1.11"
 
 ////////////////////////////////////////////////////////////////////////////////
 /* DSP step 1: layer playback from SDRAM -------------------------------------*/
@@ -659,7 +659,6 @@ const char kSdAlertTextFirmwareFolder[]             = "FWARE FOLDER ERROR";
 const char kSdAlertTextPresetFolder[]               = "PRESET FOLDER ERROR";
 const char kSdAlertTextSystemFile[]                 = "SYSTEM FILE ERROR";
 const char kSdAlertTextAnalyze[]                    = "ANALYZING SDCARD";
-const char kSdAlertTextClear[]                      = "                    ";
 
 /*----------------------------------------------------------------------------*/
 
@@ -706,8 +705,6 @@ const RGB16Color kLayerColorPalette[]               = {WHITE, GRAY_75, WHITE, GR
 const RGB16Color kBeatSelectedColor                 = MAGENTA;
 const RGB16Color kLayerSelectedColor                = CYAN;
 
-const RGB16Color kMenuHLineColor                    = GRAY_50;
-const RGB16Color kMenuVLineColor                    = GRAY_50;
 
 
 /*----------------------------------------------------------------------------*/
@@ -719,7 +716,6 @@ const uint16_t kSongOffsetY                         = 9;
 const uint16_t kSongStepBarOffsetY                  = 20;   // SONG grid cursor line (gap between beats and beat dots)
 
 const uint16_t kPlayWidth                           = 623;
-const uint16_t kPlayHeight                          = 1;
 const uint16_t kPlayX                               = 305;
 const uint16_t kPlayY                               = 115;
 
@@ -748,13 +744,8 @@ const uint16_t kImageLayerWidth                     = 920;
 const uint16_t kImageLayerHeight                    = 31;
 const uint16_t kImageLayerX                         = 20;
 const uint16_t kImageLayerY[]                       = {131, 162, 193, 224, 255, 286, 317, 348, 379, 410};
-const uint16_t kImageLayerOffsetY                   = 32;
 const uint16_t kImageLayerPalette                   = 64;
 
-const uint16_t kGraphLfoWidth                       = 240;
-const uint16_t kGraphLfoHeight                      = 60;
-const uint16_t kGraphLfoX                           = 485 + 50 + 30;
-const uint16_t kGraphLfoY                           = 30;
 
 const uint16_t kLimitAlertX                         = 285;
 const uint16_t kLimitAlertY                         = 110;
@@ -764,11 +755,7 @@ const uint16_t kSdVersionY                          = (kImageLogoY + kImageLogoH
 
 /*----------------------------------------------------------------------------*/
 
-const uint8_t kIconMenuWidth                        = 20;
-const uint8_t kIconMenuHeight                       = 20;
 
-const uint16_t kIconMenuX                           = 82;
-const uint16_t kIconMenuY                           = 50;
 
 const uint8_t kIconSelectWidth                      = 11;
 const uint8_t kIconSelectHeight                     = 11;
@@ -784,7 +771,6 @@ const uint16_t kIconStopX                           = 105;
 const uint16_t kIconRecordX                         = 125;
 
 const uint16_t kIconPalette                         = 64;
-const uint16_t kIconLayerPalette                    = 640;
 
 /*----------------------------------------------------------------------------*/
 
@@ -808,7 +794,6 @@ const uint16_t kLayerIconSourceX                    = kLayerBoxMuteX - 15 - 9;  
 /* Center Panel (UI_REDESIGN.md section 1) */
 
 // Panel area / graph / info row geometry: common/ui/Layout.h
-const uint16_t kPanelLayerImageOffsetX              = kPanelX - kImageLayerX;   // layer image column at x = kPanelX
 
 typedef enum {
     PANEL_NONE                                      = 0x00,
@@ -868,6 +853,7 @@ const uint16_t kFlowMidY                            = 292;
 const uint16_t kFlowBoxW                            = 86;
 const uint16_t kFlowCaptionGap                      = 13;                       // title row above a box
 const RGB16Color kFlowOffColor                      = GRAY_35;                  // frame and curve of an off box or LFO (2026-12-04, user decision)
+const uint16_t kPanelFill                           = 0x02AB;                   // cyan fill under curves: CYAN_DARK 80 % + CYAN 20 % (user 2026-12-20, as Synthgirl MW; was CYAN_DARK)
 const uint16_t kFlowLfoX[2]                         = {319, 399};               // LFO 01-05 / 06-10
 const uint16_t kFlowLfoTop                          = 160;                      // "LFO" title at y 147
 const uint16_t kFlowLfoW                            = 74;
@@ -879,7 +865,7 @@ const uint16_t kFlowFilH                            = 86;                       
 const uint16_t kFlowFilGap                          = 22;
 const uint16_t kFlowBusInX                          = 592;
 const uint16_t kFlowFxX                             = 604;
-const uint16_t kFlowFxH                             = 72;                       // EFF 1 y 162, EFF 2 y 256, REVERB y 350
+const uint16_t kFlowFxH                             = 72;                       // REVERB y 162, EFF 1 y 256, EFF 2 y 350 (REVERB on top, user 2026-12-19)
 const uint16_t kFlowFxGap                           = 22;
 const uint16_t kFlowBusOutX                         = 702;
 const uint16_t kFlowEqX                             = 716;
@@ -926,24 +912,17 @@ const uint8_t kBeatGraphBeatHeight                  = 55;
 // Menu tab geometry (lines, header / value / sign / select positions, text sizes): common/ui/Layout.h
 
 const RGB16Color kGlobalMenuHeaderColor             = CYAN;
-const RGB16Color kLocalMenuHeaderColor              = CYAN;
 
 const RGB16Color kGlobalMenuDataColor               = WHITE;
-const RGB16Color kLocalMenuDataColor                = WHITE;
 
 /*----------------------------------------------------------------------------*/
 
 const char kHeaderActive[]                          = "ACTIVE    ";
-const char kHeaderAnalyze[]                         = "ANALYZE   ";
 const char kHeaderBar[]                             = "BAR       ";
 const char kHeaderBlank[]                           = "          ";
 const char kHeaderClear[]                           = "CLEAR     ";
-const char kHeaderCurve[]                           = "CURVE     ";
-const char kHeaderCutoff[]                          = "CUTOFF    ";
 const char kHeaderDamping[]                         = "DAMPING   ";
 const char kHeaderDecay[]                           = "DECAY     ";
-const char kHeaderSongType[]                        = "SONG TYPE ";
-const char kHeaderFillType[]                        = "FILL TYPE ";
 const char kHeaderAttack[]                          = "ATTACK    ";
 const char kHeaderHumanize[]                        = "HUMANIZE  ";
 const char kHeaderFilter1[]                         = "FILTER 1  ";
@@ -952,39 +931,27 @@ const char kHeaderEffect1[]                         = "EFFECT 1  ";
 const char kHeaderEffect2[]                         = "EFFECT 2  ";
 const char kHeaderDepth[]                           = "DEPTH     ";
 const char kHeaderDirection[]                       = "DIRECTION ";
-const char kHeaderDry[]                             = "DRY       ";
 const char kHeaderDrive[]                           = "DRIVE     ";
-const char kHeaderEffect[]                          = "EFFECT    ";
 const char kHeaderEnd[]                             = "END       ";
 const char kHeaderEnv[]                             = "ENV       ";
-const char kHeaderEq[]                              = "PARAM EQ  ";
-const char kHeaderFeedback[]                        = "FEEDBACK  ";
-const char kHeaderFill[]                            = "FILL      ";
-const char kHeaderFilter[]                          = "FILTER    ";
 const char kHeaderFrequency[]                       = "FREQUENCY";
 const char kHeaderHighshelf[]                       = "HI-SHELF  ";
-const char kHeaderInst[]                            = "INST      ";
 const char kHeaderLevel[]                           = "LEVEL     ";
-const char kHeaderLfo[]                             = "LFO       ";
 const char kHeaderLimiter[]                         = "LIMITER   ";
 const char kHeaderNormalize[]                       = "NORMALIZE ";
 const char kHeaderInvert[]                          = "INVERT    ";
 const char kHeaderLoad[]                            = "LOAD      ";
 const char kHeaderLowshelf[]                        = "LO-SHELF  ";
-const char kHeaderMaster[]                          = "MASTER    ";
 const char kHeaderMeasure[]                         = "MEASURE   ";
-const char kHeaderMetronome[]                       = "METRONOME ";
 const char kHeaderMidiIn[]                          = "MIDI IN   ";
 const char kHeaderMidiOut[]                         = "MIDI OUT  ";
 const char kHeaderMix[]                             = "MIX       ";
 const char kHeaderLowCut[]                          = "LOW CUT   ";
 const char kHeaderNew[]                             = "NEW       ";
 const char kHeaderPan[]                             = "PAN       ";
-const char kHeaderPattern[]                         = "PATTERN   ";
 const char kHeaderPhase[]                           = "PHASE     ";
 const char kHeaderShape[]                           = "SHAPE     ";
 const char kHeaderPitch[]                           = "PITCH     ";
-const char kHeaderPlay[]                            = "PLAY      ";
 const char kHeaderPeak1[]                           = "PEAK-1    ";
 const char kHeaderPeak2[]                           = "PEAK-2    ";
 const char kHeaderPeak3[]                           = "PEAK-3    ";
@@ -993,7 +960,6 @@ const char kHeaderPredelay[]                        = "PREDELAY  ";
 const char kHeaderPrecount[]                        = "PRECOUNT  ";
 const char kHeaderRate[]                            = "RATE      ";
 const char kHeaderJitter[]                          = "JITTER    ";
-const char kHeaderResolution[]                      = "RESOLUTION";
 const char kHeaderResonance[]                       = "RESONANCE";
 const char kHeaderReverb[]                          = "REVERB    ";
 const char kHeaderProbability[]                     = "PROB      ";
@@ -1007,43 +973,20 @@ const char kHeaderStart[]                           = "START     ";
 const char kHeaderSurround[]                        = "SURROUND  ";
 const char kHeaderSyncIn[]                          = "SYNC IN   ";
 const char kHeaderSyncOut[]                         = "SYNC OUT  ";
-const char kHeaderTiming[]                          = "TIMING    ";
-const char kHeaderTemp[]                            = "TEMP      ";
 const char kHeaderTempo[]                           = "TEMPO     ";
-const char kHeaderTime[]                            = "TIME      ";
 const char kHeaderType[]                            = "TYPE      ";
-const char kHeaderVelocity[]                        = "VELOCITY  ";
 const char kHeaderVolume[]                          = "VOLUME    ";
-const char kHeaderWet[]                             = "WET       ";
 
-const char kHeaderLow[]                             = "LOW       ";
-const char kHeaderMid[]                             = "MID       ";
-const char kHeaderHigh[]                            = "HIGH      ";
 
-const char kHeaderEqFreq[6][3]                      = {"LS", "P ", "P ", "P ", "P ", "HS"};
 
-const char kDataBlank[]                             = "          ";
 const char kDataDashL[]                             = "------------";
 const char kDataDashR[]                             = "----------";
-const char kDataDashShortL[]                        = "--- ";
-const char kDataDashShortR[]                        = " ---";
-const char kDataStart[]                             = "S";
-const char kDataEnd[]                               = "E";
 const char kDataSelect[]                            = "    SELECT";
 const char kDataOn[]                                = "        ON";
 const char kDataOff[]                               = "       OFF";
 
-const char kDataShortLOn[]                          = "ON  ";
-const char kDataShortLOff[]                         = "OFF ";
-const char kDataShortROn[]                          = "  ON";
-const char kDataShortROff[]                         = " OFF";
 
-const char kDataShortLOnOff[2][4]                   = {"ON ", "OFF"};
-const char kDataShortROnOff[2][4]                   = {" ON", "OFF"};
 
-const char kDataDot[]                               = ".";
-const char kDataPlus[]                              = "+";
-const char kDataTimeBlank[]                         = "--.--.--";
 
 const char kDataMenuNum[]                           = "1234567890";
 const char kDataLayerNum[10][3]                     = {"01", "02", "03", "04", "05", "06", "07", "08", "09", "10"};
@@ -1109,10 +1052,10 @@ typedef enum {
     KEY_IO                                          = 0x05,
     KEY_FILTER_0                                    = 0x06,
     KEY_FILTER_1                                    = 0x07,
-    KEY_EQ                                          = 0x08,
+    KEY_REVERB                                      = 0x08,     // REVERB and EQ swapped (user 2026-12-19, as Synthgirl MW)
     KEY_EFFECT_0                                    = 0x09,
     KEY_EFFECT_1                                    = 0x0A,
-    KEY_REVERB                                      = 0x0B,
+    KEY_EQ                                          = 0x0B,
     KEY_LFO                                         = 0x0C,
     KEY_LAYER_INST                                  = 0x0D,
     KEY_LAYER_SONG                                  = 0x0E,
@@ -5109,7 +5052,7 @@ const uint8_t kMinCompressorWet                     = 0;
 const uint8_t kMaxCompressorWet                     = 100;
 
 const bool kInitialCompressorActive                 = false;
-const uint8_t kInitialCompressorThreshold           = 18;
+const uint8_t kInitialCompressorThreshold           = 6;
 const uint8_t kInitialCompressorRate                = 3;
 const uint8_t kInitialCompressorAttackTime          = 0;
 const uint8_t kInitialCompressorReleaseTime         = 35;
@@ -9003,8 +8946,8 @@ struct Beat {
 
     uint16_t getData() const noexcept { return data; }
 };
-// 10 bytes per beat (10 layers x 5 banks x 64 beats in RAM_D1): the LEVEL fits the 16 data bits (file format 2 layout)
-static_assert(sizeof(Beat) == 12, "Beat grew: check the RAM_D1 budget and the project file layout");  // 12 with TUNE: +12.8 KB
+// 12 bytes per beat (10 layers x 5 banks x kBeatLibrarySize beats in RAM_D1): the LEVEL fits the 16 data bits (file format 2 layout)
+static_assert(sizeof(Beat) == 12, "Beat grew: check the RAM_D1 budget and the project file layout");
 
 /*----------------------------------------------------------------------------*/
 

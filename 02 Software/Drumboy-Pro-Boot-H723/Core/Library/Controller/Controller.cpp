@@ -33,28 +33,40 @@ Controller::Controller()
 
 Controller::~Controller() {}
 
-void Controller::initialize() {
+void Controller::initialize(uint32_t fault_) {
     /// @brief Boot: option bytes, update from the SD card, application check, jump.
     /// Review 2026-12-04 (Docs/review-2026-12-04.md): the application is started only when its vector table is
     /// valid and no interrupted update is pending; otherwise the bootloader waits for an update file.
+    /// fault_: cause of the reset when the pass before ended in a fault (main.h BOOT_FAULT_x). It is shown and the
+    /// update is skipped this time, so a file or card that causes it cannot keep the device from starting.
 
     // 1. BOOT STATUS INDICATOR
     LED0_ON;
 
-    // 2. 550 MHZ NEEDS CPUFREQ_BOOST
-    boot_checkCpuFreqBoost();
+    // 2. FAULT OF THE PASS BEFORE / 550 MHZ NEEDS CPUFREQ_BOOST
+    if (fault_ != BOOT_FAULT_NONE) {
+        lcd_open();
+        lcd_drawFault(fault_, "  START ERROR  ", "UPDATE SKIPPED");
+        HAL_Delay(4000);
+        lcd.clearSdFirmwareAlert();
+    } else {
+        boot_checkCpuFreqBoost();
+    }
 
     // 3. FIRMWARE UPDATE FLOW
-    // An interrupted erase / write leaves the job file on the card: the flash is then not read (an interrupted
-    // flash operation can leave ECC errors, and a read of those faults).
+    // An interrupted erase / write leaves the job file on the card: the application is then started only when the
+    // whole of it is there (fw_jobPending).
     bool flashSuspect = false;
-    if (sd_initialize() == SD_OK) {
-        updateFirmware();
+    const SdResult card = sd_initialize();
+    if (card == SD_OK) {
+        if (fault_ == BOOT_FAULT_NONE) updateFirmware();
         flashSuspect = fw_jobPending();
+    } else if (card == SD_ERROR_FORMAT) {
+        boot_showCardFormat();
     }
 
     // 4. NO VALID APPLICATION: STAY HERE UNTIL A CARD WITH AN UPDATE FILE IS INSERTED
-    if (flashSuspect || !app_isValid()) boot_waitForFirmware();
+    if (flashSuspect || !app_isValid()) boot_waitForFirmware(card);
 
     // 5. APPLICATION JUMP
     startApplication();
@@ -93,10 +105,10 @@ FwResult Controller::updateFirmware() {
         snprintf(textVersion, sizeof(textVersion), "V%01u.%02u", header.versionMajor, header.versionMinor);
         lcd.drawText(textVersion, strlen(textVersion), 480, 338);
 
-        fw_setJob(true);
+        fw_setJob(true, header);
         fwResult = fw_program(header);
         if (fwResult == FW_OK) {
-            fw_setJob(false);
+            fw_setJob(false, header);
             lcd.setForeColor(GREEN);
             lcd.setBackColor(BLACK);
             for (uint8_t i = 0; i < 200; i++) {
@@ -104,6 +116,10 @@ FwResult Controller::updateFirmware() {
                 HAL_Delay(5);
             }
             HAL_Delay(500);
+        }
+        if (fwResult != FW_OK) {  // the error text replaces the version and the bar
+            lcd.setForeColor(BLACK);
+            lcd.fillRect(360, 330, 240, 70);
         }
     }
 
@@ -140,12 +156,14 @@ FwResult Controller::updateFirmware() {
 void Controller::startApplication() {
     /// @brief Transfers execution to the application vector table entry point with a clean interrupt state.
 
-    void (*appEntry)(void) = (void (*)(void))(*((uint32_t*)(FLASH_FIRMWARE_ADDRESS + 4)));
+    const uint32_t appStack = *(const volatile uint32_t*)FLASH_FIRMWARE_ADDRESS;
+    const uint32_t appEntry = *(const volatile uint32_t*)(FLASH_FIRMWARE_ADDRESS + 4);
 
     // 1. INTERRUPT DISABLE + CLEANUP
     // No IRQ between the MSP update and the jump; nothing enabled or pending from the bootloader reaches the
     // application (EXTI lines of keys / encoders, timers, SDMMC).
     __disable_irq();
+    boot_clearFault();
     SysTick->CTRL = 0;
     SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk;
     for (uint8_t i = 0; i < (sizeof(NVIC->ICER) / sizeof(NVIC->ICER[0])); i++) {
@@ -159,8 +177,8 @@ void Controller::startApplication() {
     __ISB();
 
     // 2. STACK POINTER UPDATE + JUMP
-    __set_MSP(*(uint32_t*)FLASH_FIRMWARE_ADDRESS);
-    appEntry();
+    __ASM volatile("msr msp, %0\n\tbx %1" : : "r"(appStack), "r"(appEntry));
+    __builtin_unreachable();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -195,37 +213,96 @@ bool Controller::image_vectorsValid(uint32_t stackPointer_, uint32_t resetVector
     return stackOk && resetOk;
 }
 
+// Reads of application flash that may hold ECC double errors (power lost during an erase / write): such a read is a bus
+// fault. With BFHFNMIGN and FAULTMASK the core ignores it, and end() reports it. Interrupts are off meanwhile.
+class FlashReadGuard {
+   private:
+    uint32_t ccr;
+    uint32_t faultmask;
+
+   public:
+    FlashReadGuard() : ccr(SCB->CCR), faultmask(__get_FAULTMASK()) {
+        FLASH->CCR1 = FLASH_CCR_CLR_SNECCERR | FLASH_CCR_CLR_DBECCERR;
+        __set_FAULTMASK(1);
+        SCB->CCR = ccr | SCB_CCR_BFHFNMIGN_Msk;
+        SCB->CFSR = SCB_CFSR_BUSFAULTSR_Msk;  // write 1 to clear
+        __DSB();
+        __ISB();
+    }
+    bool end() {
+        /// @brief Back to normal fault handling; true when every read since the constructor was good.
+        __DSB();
+        __ISB();
+        const bool good = !(SCB->CFSR & SCB_CFSR_BUSFAULTSR_Msk) && !(FLASH->SR1 & FLASH_SR_DBECCERR);
+        SCB->CFSR = SCB_CFSR_BUSFAULTSR_Msk;
+        FLASH->CCR1 = FLASH_CCR_CLR_SNECCERR | FLASH_CCR_CLR_DBECCERR;
+        SCB->CCR = ccr;
+        __DSB();
+        __ISB();
+        __set_FAULTMASK(faultmask);
+        return good;
+    }
+};
+
 bool Controller::app_isValid() {
     /// @brief The application vector table is written last by fw_program(), so a valid one means the last write
-    /// finished (erased flash reads 0xFFFFFFFF).
+    /// finished (erased flash reads 0xFFFFFFFF; a half-erased one can have ECC errors: not valid).
+    FlashReadGuard guard;
     const uint32_t stackPointer = *(const volatile uint32_t*)FLASH_FIRMWARE_ADDRESS;
     const uint32_t resetVector = *(const volatile uint32_t*)(FLASH_FIRMWARE_ADDRESS + 4);
+    if (!guard.end()) return false;
     return image_vectorsValid(stackPointer, resetVector, kFlashAppSize);
 }
 
-void Controller::boot_waitForFirmware() {
+void Controller::boot_waitForFirmware(SdResult cardResult_) {
     /// @brief No usable application: shows NO FIRMWARE and tries an update each time a card is inserted, until
     /// one installs a valid application. Never returns otherwise.
     lcd_open();
     bool cardPresent = (sd_detect() == SD_OK);
-    lcd_drawNoFirmware(cardPresent);
+    // the card was mounted before this call; a mounted one without a usable update file: "REINSERT ..."
+    SdResult card = cardPresent ? cardResult_ : SD_ERROR_DETECT;
+    lcd_drawNoFirmware(card);
+    boot_clearFault();
 
     while (true) {
         HAL_Delay(100);
         const bool cardNow = (sd_detect() == SD_OK);
         if (cardNow == cardPresent) continue;
         cardPresent = cardNow;
+        card = SD_ERROR_DETECT;
         if (cardPresent) {
             HAL_Delay(250);  // contacts settle after the insertion
             sd_release();
             lcd.clearSdFirmwareAlert();
-            if (sd_initialize() == SD_OK) {
-                const FwResult result = updateFirmware();
-                if ((result == FW_OK) && !fw_jobPending() && app_isValid()) return;
+            card = sd_initialize();
+            if (card == SD_OK) {
+                updateFirmware();
+                // also without an update file: the card with the job file of a finished update frees the application
+                if (!fw_jobPending() && app_isValid()) return;
             }
         }
-        lcd_drawNoFirmware(cardPresent);
+        lcd_drawNoFirmware(card);
     }
+}
+
+void Controller::boot_showInitFault(uint32_t fault_) {
+    /// @brief A clock or peripheral did not start (hardware): shows it and stays here. Runs before the clock setup, on
+    /// the internal oscillator; needs only the GPIOs.
+    LED0_ON;
+    lcd_open();
+    lcd_drawFault(fault_, "HARDWARE ERROR", "SWITCH OFF AND ON");
+    while (true) {
+    }
+}
+
+void Controller::boot_showCardFormat() {
+    /// @brief The card has no FAT file system (e.g. exFAT): an update file on it cannot be seen. It was passed silently.
+    lcd_open();
+    lcd_drawFwFrame(false, " SD CARD FORMAT ");
+    lcd.setFont(FONT_05x07);
+    lcd.drawText("FORMAT SD CARD AS FAT32", 23, 480, 360);
+    HAL_Delay(2500);
+    lcd.clearSdFirmwareAlert();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -345,7 +422,7 @@ FwResult Controller::fw_program(const FwHeader& header_) {
             result = FW_ERROR_WRITE;
             continue;
         }
-        if (crc_update(0, (const void*)FLASH_FIRMWARE_ADDRESS, header_.firmwareSize) != header_.crc) {
+        if (!crc_flashMatches(header_)) {
             result = FW_ERROR_VERIFY;
             continue;
         }
@@ -376,42 +453,61 @@ void Controller::fw_archiveAll() {
         strcpy(source, sd.fileInfo.fname);
         char target[sizeof(kFwArchiveFolder) + 1 + sizeof(sd.fileInfo.fname)];
         snprintf(target, sizeof(target), "%s/%s", kFwArchiveFolder, source);
-        if (f_rename(source, target) != FR_OK) f_unlink(source);
+        if (f_rename(source, target) != FR_OK) {
+            f_chmod(source, 0, AM_RDO);  // a read-only file is not deleted otherwise: it was installed at every start
+            f_unlink(source);
+        }
     }
 }
 
-static void fw_jobContent(uint8_t (&content_)[20]) {
-    // "RWJOB" + the 96-bit device UID: a card with a job file of another device does not block this one
+const uint8_t kJobSize = 28;
+
+static void fw_jobContent(uint8_t (&content_)[kJobSize], const FwHeader& header_) {
+    // "RWJOB" + the 96-bit device UID (a card with a job file of another device does not block this one) + size and
+    // CRC-32 of the payload being written
     memcpy(content_, "RWJOB", 5);
     const uint32_t uid[3] = {HAL_GetUIDw0(), HAL_GetUIDw1(), HAL_GetUIDw2()};
     memcpy(&content_[5], uid, 12);
     content_[17] = content_[18] = content_[19] = 0;
+    memcpy(&content_[20], &header_.firmwareSize, 4);
+    memcpy(&content_[24], &header_.crc, 4);
 }
 
 bool Controller::fw_jobPending() {
-    /// @brief True while this device's job file of an unfinished erase / write is on the card.
+    /// @brief True while this device's job file of an unfinished erase / write is on the card. A job file that could not
+    /// be removed after a finished write does not count: the flash then holds exactly the payload named in it.
     FIL job;
     if (f_open(&job, kFwJobFile, FA_READ) != FR_OK) return false;
-    uint8_t expected[20];
-    uint8_t content[20] = {};
+    uint8_t expected[kJobSize];
+    uint8_t content[kJobSize] = {};
     UINT bytesRead = 0;
-    fw_jobContent(expected);
-    const bool pending = (f_read(&job, content, sizeof(content), &bytesRead) == FR_OK) &&
-                         (bytesRead == sizeof(content)) && (memcmp(content, expected, sizeof(content)) == 0);
+    const bool read = (f_read(&job, content, sizeof(content), &bytesRead) == FR_OK) && (bytesRead == sizeof(content));
     f_close(&job);
-    return pending;
+    if (!read) return false;
+
+    FwHeader header;
+    memcpy(&header.firmwareSize, &content[20], 4);
+    memcpy(&header.crc, &content[24], 4);
+    fw_jobContent(expected, header);
+    if (memcmp(content, expected, sizeof(content)) != 0) return false;
+
+    if ((header.firmwareSize > 0) && (header.firmwareSize <= kFlashAppSize) && crc_flashMatches(header) && app_isValid()) {
+        fw_setJob(false, header);
+        return false;
+    }
+    return true;
 }
 
-bool Controller::fw_setJob(bool active_) {
+bool Controller::fw_setJob(bool active_, const FwHeader& header_) {
     /// @brief Creates the job file before the flash is erased and removes it after a verified write. Returns false
     /// when the card could not be written (the update still runs: the vector table written last protects it).
     if (active_) {
         sd_createDirectory("System");
         FIL job;
         if (f_open(&job, kFwJobFile, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return false;
-        uint8_t content[20];
+        uint8_t content[kJobSize];
         UINT written = 0;
-        fw_jobContent(content);
+        fw_jobContent(content, header_);
         bool ok = (f_write(&job, content, sizeof(content), &written) == FR_OK) && (written == sizeof(content));
         ok = (f_close(&job) == FR_OK) && ok;
         return ok;
@@ -436,6 +532,13 @@ uint32_t Controller::crc_update(uint32_t initial, const void *buf, uint32_t len)
         c = kCrcTable[(c ^ u[i]) & 0xFF] ^ (c >> 8);
     }
     return c ^ 0xFFFFFFFF;
+}
+
+bool Controller::crc_flashMatches(const FwHeader& header_) {
+    /// @brief True when the application flash holds the payload of header_ (an ECC error counts as a mismatch).
+    FlashReadGuard guard;
+    const uint32_t crc = crc_update(0, (const void*)FLASH_FIRMWARE_ADDRESS, header_.firmwareSize);
+    return guard.end() && (crc == header_.crc);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -576,6 +679,7 @@ SdResult Controller::sd_initialize() {
 
     // 2. MOUNT WITH RETRIES (3 attempts, 250 ms apart, like the application)
     // Only a card that did not answer is tried again; a card without a FAT file system (e.g. exFAT) is not.
+    SdResult result = SD_ERROR_MOUNT;
     for (uint8_t attempt = 0; attempt < 3; attempt++) {
         if (attempt > 0) {
             sd_release();
@@ -583,10 +687,11 @@ SdResult Controller::sd_initialize() {
         }
         const FRESULT fr = f_mount(&sd.fs, SDPath, 1);
         if (fr == FR_OK) return SD_OK;
+        if (fr == FR_NO_FILESYSTEM) result = SD_ERROR_FORMAT;
         if ((fr != FR_NOT_READY) && (fr != FR_DISK_ERR)) break;
     }
     sd_release();
-    return SD_ERROR_MOUNT;
+    return result;
 }
 
 void Controller::sd_release() {
@@ -690,8 +795,8 @@ FRESULT Controller::sd_deleteDirectory(const char *path) {
     while (listFile) {
         res = f_readdir(&dir, &fileInfo);
         if ((res == FR_OK) && (fileInfo.fname[0] != 0)) {
-            memset(file, 0x00, strlen(file));
-            sprintf((char *)file, "%s/%s", path, fileInfo.fname);
+            // a path that does not fit is left alone (it was written past the buffer)
+            if (snprintf(file, sizeof(file), "%s/%s", path, fileInfo.fname) >= (int)sizeof(file)) continue;
             (fileInfo.fattrib & AM_DIR) ? sd_deleteDirectory(file) : f_unlink(file);
         } else {
             listFile = false;
@@ -769,7 +874,7 @@ void Controller::lcd_drawFwStatus(FwResult result_) {
     lcd.drawText(reason, strlen(reason), 480, 360);
 }
 
-void Controller::lcd_drawNoFirmware(bool cardPresent_) {
+void Controller::lcd_drawNoFirmware(SdResult card_) {
     // 1. NO APPLICATION SCREEN
     // The update file stays on the card after a failed write, so reinserting the card retries it.
     lcd.clearSdFirmwareAlert();
@@ -778,6 +883,23 @@ void Controller::lcd_drawNoFirmware(bool cardPresent_) {
     lcd.setBackColor(BLACK);
     lcd.setFont(FONT_05x07);
     lcd.setAlignment(CENTER);
-    const char* hint = cardPresent_ ? "REINSERT SD CARD WITH UPDATE FILE" : "INSERT SD CARD WITH UPDATE FILE";
+    const char* hint = "REINSERT SD CARD WITH UPDATE FILE";
+    if (card_ == SD_ERROR_DETECT) hint = "INSERT SD CARD WITH UPDATE FILE";
+    if (card_ == SD_ERROR_FORMAT) hint = "FORMAT SD CARD AS FAT32";
+    if (card_ == SD_ERROR_MOUNT) hint = "SD CARD ERROR, TRY ANOTHER CARD";
     lcd.drawText(hint, strlen(hint), 480, 360);
+}
+
+void Controller::lcd_drawFault(uint32_t fault_, const char* title_, const char* hint_) {
+    // 1. FAULT SCREEN
+    // Cause of the last reset (main.h BOOT_FAULT_x) and what follows.
+    static const char* const text[] = {"", "NMI / CLOCK", "HARD FAULT", "MEMORY FAULT", "BUS FAULT", "USAGE FAULT", "CLOCK / PERIPHERAL"};
+    const char* cause = (fault_ < (sizeof(text) / sizeof(text[0]))) ? text[fault_] : "";
+    lcd_drawFwFrame(false, title_);
+    lcd.setForeColor(RED);
+    lcd.setBackColor(BLACK);
+    lcd.setFont(FONT_05x07);
+    lcd.setAlignment(CENTER);
+    lcd.drawText(cause, strlen(cause), 480, 348);
+    lcd.drawText(hint_, strlen(hint_), 480, 366);
 }

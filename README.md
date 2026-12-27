@@ -50,9 +50,9 @@ The MCU sits at the center of six subsystems: an NT35510 display driven over a 1
 
 02 Software/
   Drumboy-Pro-Boot-H723/   Bootloader V2.00 — STM32CubeIDE project
-  Drumboy-Pro-App-H723/    Application firmware V1.10 — STM32CubeIDE project (common/: code shared with the
+  Drumboy-Pro-App-H723/    Application firmware V1.11 — STM32CubeIDE project (common/: code shared with the
                            other Randomwaves instruments: LCD, panel graphs, menu tabs)
-  Firmware/                 Firmware V1.10: update file, application binary, update file builder
+  Firmware/                 Firmware V1.11: update file, release notes, application binary, update file builder
   Sd Card/                  Reference SD card contents (samples, presets, first 5 projects and drumkits, system images)
 ```
 
@@ -75,33 +75,41 @@ A full BOM is generated from KiCad at `production/bom.csv`. See the [wiki](https
 
 ## Firmware
 
-Current version: **firmware V1.10** for the **Ver 09** board (hardware files in this repository). Built with
+Current version: **firmware V1.11** ([release notes](<02 Software/Firmware/Release-Notes-V1.11.md>)) for the **Ver 09** board (hardware files in this repository). Built with
 **STM32CubeIDE**, written in C/C++ against the STM32 HAL.
 
 - Bootloader owns flash sector 0 (`0x08000000`–`0x0801FFFF`; V2.00 keeps a version record in its last 32 bytes)
 - Application owns sectors 1–7 (`0x08020000`–`0x080FFFFF`), with the vector table relocated at startup
 
-### Updating to V1.10 from the SD card
+### Updating to V1.11 from the SD card
 
-1. Copy `02 Software/Firmware/Drumboy_Pro_Fw_01_10.bin` to the root of the SD card.
-2. Replace the card's `System/Image` folder with `02 Software/Sd Card/System/Image`: V1.10 reads the screen images
-   as `.bmp` files (the earlier `.rwi` files are no longer used; without the new images the device reports a
-   system file error).
-3. Switch the device on: the bootloader checks the file (header, size, CRC-32), writes it and starts V1.10. The update
-   file is then moved to `System/Firmware`. Projects and drumkits from older firmware are converted at the first start
-   to the V1.10 file format ("[ n FILES CONVERTED ]"); a copy of each old file is kept in `System/Backup/File` and
-   `System/Backup/Drumkit`. V1.10 files cannot be used with earlier firmware (to go back, restore the backups).
+> **REV and EQ keys swapped:** on a unit with the old key legends, after the update the key printed "EQ" opens REVERB
+> and the key printed "REV" opens EQ.
+
+1. Copy `02 Software/Firmware/Drumboy_Pro_Fw_01_11.bin` to the root of the SD card.
+2. Only when updating from firmware older than V1.10: replace the card's `System/Image` folder with
+   `02 Software/Sd Card/System/Image`. Since V1.10 the screen images are read as `.bmp` files (the earlier `.rwi` files
+   are no longer used; without the new images the device reports a system file error).
+3. Switch the device on: the bootloader checks the file (header, size, CRC-32), writes it and starts V1.11. The update
+   file is then moved to `System/Firmware`.
+
+Project and drumkit files of V1.10 load as before. Files from firmware older than V1.10 are converted at the first start
+("[ n FILES CONVERTED ]"); a copy of each old file is kept in `System/Backup/File` and `System/Backup/Drumkit`. Converted
+files cannot be used with firmware older than V1.10 (to go back, restore the backups).
 
 The update file works with the bootloader shipped on the devices. `Drumboy-Pro-Firmware-Builder.cpp` makes the update
 file from `Drumboy-Pro-App-H723.bin` (header, version, size, CRC-32; payload padded to 32-byte flash words).
 
 ### Bootloader V2.00
 
-The bootloader source here is **V2.00** (not yet tested on hardware; devices ship with the earlier bootloader, which
-cannot be updated from the SD card). Same update file format; new: application check before the jump ("NO FIRMWARE"
-screen instead of a dark screen), the update file is kept after a failed write and retried, the highest version is
-taken when there are several files, an SD card that does not answer no longer stops the start-up, and a version
-record for the application.
+The bootloader source here is **V2.00**, tested on a Ver 09 board and used on new units. Units shipped earlier keep
+their bootloader, which cannot be updated from the SD card. The update file format is the same for both. New in V2.00:
+
+- application check before the jump ("NO FIRMWARE" screen instead of a dark screen)
+- an interrupted or failed update is written again at the next start with the card in; with several files, the highest version is taken
+- SD card errors are retried, a card that does not answer no longer stops the start-up, and a card that is not FAT32 is reported
+- an error screen after a hardware fault
+- a version record for the application
 
 To flash over SWD, wire an ST-Link V2 to the board's `SWDIO` (PA13), `SWCLK` (PA14), and `GND` pins, then build and flash from STM32CubeIDE. See the wiki's [Build, Flash & Debug](https://www.randomwaves.io/drumboy-pro/drumboy-pro-wiki.html) section for details.
 

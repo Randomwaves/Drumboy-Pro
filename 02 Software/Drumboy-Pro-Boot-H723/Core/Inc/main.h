@@ -53,6 +53,18 @@ extern "C" {
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
+/* Bootloader fault (2026-12-22): the fault handlers and Error_Handler() ended in an endless loop with a dark screen. They
+   note the cause in RAM and reset; the next pass of main() reads it with boot_takeFault() and shows it. */
+#define BOOT_FAULT_NONE     0U
+#define BOOT_FAULT_NMI      1U   /* also a stopped HSE (clock security system) */
+#define BOOT_FAULT_HARD     2U
+#define BOOT_FAULT_MEMORY   3U
+#define BOOT_FAULT_BUS      4U
+#define BOOT_FAULT_USAGE    5U
+#define BOOT_FAULT_INIT     6U   /* Error_Handler(): a clock or peripheral did not start */
+void boot_fault(uint32_t code) __attribute__((noreturn));
+uint32_t boot_takeFault(uint32_t* duringInit);
+void boot_clearFault(void);
 
 /* USER CODE END EFP */
 

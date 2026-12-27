@@ -15,11 +15,11 @@
 using namespace std;
 
 const char sourceName[] = "Drumboy-Pro-App-H723.bin";
-const char targetName[] = "Drumboy_Pro_Fw_01_10.bin";
+const char targetName[] = "Drumboy_Pro_Fw_01_11.bin";
 
 // Decimal: the bootloader accepts major < 10 and minor < 100 and shows them as V<major>.<minor, two digits>.
 const uint16_t versionMajor = 1;
-const uint16_t versionMinor = 10;
+const uint16_t versionMinor = 11;
 
 const char headerTitle[] = "RW_DRUMBOY_PRO_FIRMWARE ";      // 24 bytes, no terminator written
 const uint32_t kFlashWord = 32;                              // STM32H723 flash programming unit
